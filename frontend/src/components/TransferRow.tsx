@@ -1,0 +1,117 @@
+import React from 'react';
+import type { Transfer } from '../types/ethershare';
+import { fileIcon, formatBytes, formatETA, formatSpeed } from '../utils/format';
+
+interface TransferRowProps {
+  transfer: Transfer;
+  onPause?: (id: string) => void;
+  onResume?: (id: string) => void;
+  onCancel?: (id: string) => void;
+  showActions?: boolean;
+}
+
+export const TransferRow: React.FC<TransferRowProps> = ({
+  transfer,
+  onPause,
+  onResume,
+  onCancel,
+  showActions = true,
+}) => {
+  const isActive = transfer.state === 'active';
+  const title =
+    transfer.files && transfer.files.length === 1
+      ? transfer.files[0].name
+      : transfer.files && transfer.files.length > 1
+        ? `${transfer.files[0].name} + ${transfer.files.length - 1} more`
+        : 'File transfer';
+
+  const icon =
+    transfer.files && transfer.files.length > 1
+      ? '📁'
+      : fileIcon(title);
+
+  const verb =
+    transfer.direction === 'send'
+      ? isActive
+        ? `Sending to ${transfer.peer_name}`
+        : transfer.state === 'queued'
+          ? `Queued for ${transfer.peer_name}`
+          : `Sent to ${transfer.peer_name}`
+      : isActive
+        ? `Receiving from ${transfer.peer_name}`
+        : `From ${transfer.peer_name}`;
+
+  const pct = Math.min(100, Math.max(0, Math.round(transfer.percentage || 0)));
+
+  return (
+    <div className="transfer">
+      <div className="transfericon">{icon}</div>
+      <div className="transferbody">
+        <div className="transfername">{title}</div>
+        <div className="transferdest">{verb}</div>
+
+        {isActive && (
+          <div className="bar">
+            <span style={{ width: `${pct}%` }} />
+          </div>
+        )}
+
+        <div className="metrics">
+          {isActive ? (
+            <span>
+              <b>{formatBytes(transfer.transferred_bytes)}</b> of {formatBytes(transfer.total_bytes)}{' '}
+              {transfer.direction === 'receive' ? 'received' : 'transferred'} ({pct}%)
+            </span>
+          ) : (
+            <>
+              <span>
+                <b>{formatBytes(transfer.total_bytes)}</b>
+              </span>
+              {transfer.error_message && <span>{transfer.error_message}</span>}
+            </>
+          )}
+        </div>
+
+        {showActions && (isActive || transfer.state === 'paused' || transfer.state === 'queued') && (
+          <div className="row-actions">
+            {isActive && onPause && (
+              <button type="button" className="mini-btn" onClick={() => onPause(transfer.id)}>
+                Pause
+              </button>
+            )}
+            {transfer.state === 'paused' && onResume && (
+              <button type="button" className="mini-btn" onClick={() => onResume(transfer.id)}>
+                Resume
+              </button>
+            )}
+            {onCancel && (
+              <button type="button" className="mini-btn" onClick={() => onCancel(transfer.id)}>
+                Cancel
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Section 7.3: Active rows prioritize operational metrics; no Sending/Receiving pills */}
+      {isActive ? (
+        <div className="transferstats">
+          <strong>{formatSpeed(transfer.speed_bps)}</strong>
+          <small>{formatETA(transfer.eta_seconds)}</small>
+        </div>
+      ) : (
+        <span
+          className={`status ${
+            transfer.state === 'completed'
+              ? 'done'
+              : transfer.state === 'failed' || transfer.state === 'cancelled'
+                ? 'failed'
+                : ''
+          }`}
+        >
+          {transfer.state.charAt(0).toUpperCase() + transfer.state.slice(1)}
+        </span>
+      )}
+    </div>
+  );
+};

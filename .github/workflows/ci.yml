@@ -1,0 +1,71 @@
+name: EtherShare CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@latest
+
+      - name: Install frontend dependencies
+        run: cd frontend && pnpm install
+
+      - name: Run Go tests
+        run: go test ./backend/... -v -race -count=1
+
+      - name: TypeScript type check
+        run: cd frontend && pnpm tsc --noEmit
+
+      - name: Build application
+        run: wails3 build
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ethershare-windows
+          path: build/bin/
+
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Run go vet
+        run: go vet ./backend/...
+
+      - name: Check formatting
+        run: |
+          $unformatted = gofmt -l ./backend/
+          if ($unformatted) {
+            Write-Host "Unformatted files:"
+            Write-Host $unformatted
+            exit 1
+          }

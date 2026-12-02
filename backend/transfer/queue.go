@@ -1,0 +1,141 @@
+package transfer
+
+import (
+	"fmt"
+	"log/slog"
+	"sync"
+)
+
+// Queue manages active, queued, paused, completed, and failed transfers with bounded concurrency.
+type Queue struct {
+	maxConcurrent int
+	logger        *slog.Logger
+
+	mu        sync.RWMutex
+	transfers map[string]*Transfer
+	order     []string
+}
+
+// NewQueue creates a Queue with maxConcurrent (default 2).
+func NewQueue(maxConcurrent int, logger *slog.Logger) *Queue {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Queue{
+		maxConcurrent: maxConcurrent,
+		logger:        logger.With("component", "transfer.queue"),
+		transfers:     make(map[string]*Transfer),
+	}
+}
+
+// Add inserts a transfer into the queue.
+func (q *Queue) Add(t *Transfer) error {
+	if t == nil || t.ID == "" {
+		return fmt.Errorf("invalid transfer")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, exists := q.transfers[t.ID]; exists {
+		return fmt.Errorf("transfer %s already exists", t.ID)
+	}
+	q.transfers[t.ID] = t
+	q.order = append(q.order, t.ID)
+	return nil
+}
+
+// Get returns a transfer by ID.
+func (q *Queue) Get(id string) (*Transfer, bool) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	t, ok := q.transfers[id]
+	return t, ok
+}
+
+// GetAll returns all transfers in insertion order (newest first).
+func (q *Queue) GetAll() []*Transfer {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	out := make([]*Transfer, 0, len(q.order))
+	for i := len(q.order) - 1; i >= 0; i-- {
+		if t, ok := q.transfers[q.order[i]]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// GetActive returns transfers in active or queued state.
+func (q *Queue) GetActive() []*Transfer {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	var out []*Transfer
+	for i := len(q.order) - 1; i >= 0; i-- {
+		if t, ok := q.transfers[q.order[i]]; ok {
+			if t.State == StateActive || t.State == StateQueued {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// ActiveCount returns the number of currently active transfers.
+func (q *Queue) ActiveCount() int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	count := 0
+	for _, t := range q.transfers {
+		if t.State == StateActive {
+			count++
+		}
+	}
+	return count
+}
+
+// UpdateState updates the state and optional error message of a transfer.
+func (q *Queue) UpdateState(id string, state TransferState, errMsg string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t, ok := q.transfers[id]
+	if !ok {
+		return fmt.Errorf("transfer %s not found", id)
+	}
+	t.State = state
+	t.ErrorMessage = errMsg
+	return nil
+}
+
+// UpdateProgress updates progress metrics on a tracked transfer.
+func (q *Queue) UpdateProgress(p TransferProgress) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t, ok := q.transfers[p.TransferID]
+	if !ok {
+		return
+	}
+	t.TransferredBytes = p.BytesTransferred
+	t.SpeedBps = p.SpeedBps
+	t.ETASeconds = p.ETASeconds
+	t.Percentage = p.Percentage
+	if p.State != "" {
+		t.State = p.State
+	}
+}
+
+// Pause marks an active transfer paused.
+func (q *Queue) Pause(id string) error {
+	return q.UpdateState(id, StatePaused, "")
+}
+
+// Resume marks a paused/interrupted transfer queued.
+func (q *Queue) Resume(id string) error {
+	return q.UpdateState(id, StateQueued, "")
+}
+
+// Cancel marks a transfer cancelled.
+func (q *Queue) Cancel(id string) error {
+	return q.UpdateState(id, StateCancelled, "")
+}
