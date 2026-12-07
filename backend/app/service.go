@@ -26,14 +26,14 @@ import (
 
 // IncomingRequest represents a pending incoming transfer awaiting user approval.
 type IncomingRequest struct {
-	TransferID string                   `json:"transfer_id"`
-	SenderID   string                   `json:"sender_id"`
-	SenderName string                   `json:"sender_name"`
-	Trusted    bool                     `json:"trusted"`
-	FileCount  int                      `json:"file_count"`
-	TotalSize  int64                    `json:"total_size"`
-	FileNames  []string                 `json:"file_names"`
-	ReceivedAt time.Time                `json:"received_at"`
+	TransferID string    `json:"transfer_id"`
+	SenderID   string    `json:"sender_id"`
+	SenderName string    `json:"sender_name"`
+	Trusted    bool      `json:"trusted"`
+	FileCount  int       `json:"file_count"`
+	TotalSize  int64     `json:"total_size"`
+	FileNames  []string  `json:"file_names"`
+	ReceivedAt time.Time `json:"received_at"`
 	offer      *protocol.FileOfferMessage
 	session    *connection.Session
 	decisionCh chan bool
@@ -41,17 +41,17 @@ type IncomingRequest struct {
 
 // DiagnosticInfo aggregates network, discovery, listener, and firewall diagnostics (Section 11.1).
 type DiagnosticInfo struct {
-	DeviceID         string                           `json:"device_id"`
-	DeviceName       string                           `json:"device_name"`
-	Fingerprint      string                           `json:"fingerprint"`
-	NetworkStatus    network.NetworkStatus            `json:"network_status"`
-	DiscoveryStatus  discovery.DiscoveryStatus        `json:"discovery_status"`
-	ListenerAddr     string                           `json:"listener_addr"`
-	ListenerPort     int                              `json:"listener_port"`
-	FirewallRules    []winplatform.FirewallRuleStatus `json:"firewall_rules"`
-	RecentErrors     []string                         `json:"recent_errors"`
-	ProtocolVersion  uint16                           `json:"protocol_version"`
-	AppVersion       string                           `json:"app_version"`
+	DeviceID        string                           `json:"device_id"`
+	DeviceName      string                           `json:"device_name"`
+	Fingerprint     string                           `json:"fingerprint"`
+	NetworkStatus   network.NetworkStatus            `json:"network_status"`
+	DiscoveryStatus discovery.DiscoveryStatus        `json:"discovery_status"`
+	ListenerAddr    string                           `json:"listener_addr"`
+	ListenerPort    int                              `json:"listener_port"`
+	FirewallRules   []winplatform.FirewallRuleStatus `json:"firewall_rules"`
+	RecentErrors    []string                         `json:"recent_errors"`
+	ProtocolVersion uint16                           `json:"protocol_version"`
+	AppVersion      string                           `json:"app_version"`
 }
 
 // SelectedFileInfo describes a user-selected file or folder for the Send UI.
@@ -64,11 +64,11 @@ type SelectedFileInfo struct {
 
 // Service is the Wails-bound Application Service Layer.
 type Service struct {
-	app      *application.App
-	logger   *slog.Logger
-	dataDir  string
-	ctx      context.Context
-	cancel   context.CancelFunc
+	app     *application.App
+	logger  *slog.Logger
+	dataDir string
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	db            *storage.Database
 	deviceStore   *storage.DeviceStore
@@ -81,10 +81,10 @@ type Service struct {
 	securityMgr   *security.Manager
 	transferQueue *transfer.Queue
 
-	mu              sync.RWMutex
-	incomingReqs    map[string]*IncomingRequest
-	activeCancels   map[string]context.CancelFunc
-	recentErrors    []string
+	mu            sync.RWMutex
+	incomingReqs  map[string]*IncomingRequest
+	activeCancels map[string]context.CancelFunc
+	recentErrors  []string
 }
 
 // NewService creates the EtherShare Application Service.

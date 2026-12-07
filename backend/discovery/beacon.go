@@ -10,13 +10,13 @@ import (
 const minBeaconSize = 4 + 2 + 1 + 16 + 2 + 2 + 4 + 16 // 47 bytes
 
 var (
-	ErrBeaconTooShort   = errors.New("beacon datagram too short")
-	ErrBeaconTooLarge   = errors.New("beacon datagram exceeds maximum size")
-	ErrInvalidMagic     = errors.New("invalid beacon magic")
-	ErrInvalidVersion   = errors.New("unsupported beacon protocol version")
-	ErrInvalidMsgType   = errors.New("invalid beacon message type")
-	ErrInvalidNameLen   = errors.New("invalid device name length")
-	ErrInvalidPort      = errors.New("invalid TCP port in beacon")
+	ErrBeaconTooShort    = errors.New("beacon datagram too short")
+	ErrBeaconTooLarge    = errors.New("beacon datagram exceeds maximum size")
+	ErrInvalidMagic      = errors.New("invalid beacon magic")
+	ErrInvalidVersion    = errors.New("unsupported beacon protocol version")
+	ErrInvalidMsgType    = errors.New("invalid beacon message type")
+	ErrInvalidNameLen    = errors.New("invalid device name length")
+	ErrInvalidPort       = errors.New("invalid TCP port in beacon")
 	ErrInvalidDeviceName = errors.New("device name is not valid UTF-8")
 )
 

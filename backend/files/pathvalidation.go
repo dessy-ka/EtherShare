@@ -14,9 +14,9 @@ const (
 )
 
 var (
-	ErrInvalidPath      = errors.New("invalid relative file path")
-	ErrPathTraversal    = errors.New("path traversal not permitted")
-	ErrReservedFilename = errors.New("platform-reserved filename")
+	ErrInvalidPath       = errors.New("invalid relative file path")
+	ErrPathTraversal     = errors.New("path traversal not permitted")
+	ErrReservedFilename  = errors.New("platform-reserved filename")
 	ErrDestinationEscape = errors.New("resolved path escapes destination root")
 )
 

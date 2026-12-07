@@ -63,9 +63,9 @@ ethershare/
 ### Prerequisites
 
 - Windows 11 (64-bit)
-- Go 1.27.4+
-- Node.js 20+
-- pnpm
+- Go 1.27.4 or newer
+- Node.js 22+ (required by pnpm 12)
+- pnpm 12.26.0+
 - Wails v3.1.0 CLI (`go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`)
 
 ### Development

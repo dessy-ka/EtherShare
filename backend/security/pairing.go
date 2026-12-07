@@ -45,7 +45,7 @@ type RateLimiter struct {
 }
 
 type attemptState struct {
-	failures    int
+	failures     int
 	blockedUntil time.Time
 }
 
