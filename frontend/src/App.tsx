@@ -95,6 +95,9 @@ export const App: React.FC = () => {
       bridge.on('transfer:requested', () =>
         bridge.getIncomingRequests().then((r) => setIncomingReqs(r || []))
       ),
+      bridge.on('transfer:started', () =>
+        bridge.getActiveTransfers().then((list) => setTransfers(list || []))
+      ),
       bridge.on('transfer:progress', (raw) => {
         const p = raw as TransferProgress;
         setTransfers((prev) =>
@@ -112,15 +115,23 @@ export const App: React.FC = () => {
           )
         );
       }),
-      bridge.on('transfer:complete', () => {
+      bridge.on('transfer:complete', (raw) => {
+        const completion = raw as { direction?: string; files_received?: number };
         bridge.getActiveTransfers().then((list) => {
           const all = list || [];
           setTransfers(all);
-          const stillActive = all.some(
-            (t) => t.direction === 'send' && (t.state === 'active' || t.state === 'queued')
-          );
-          if (!stillActive) {
-            setCompletionMsg('Your files have been sent successfully. You can safely close EtherShare.');
+
+          if (completion.direction === 'send') {
+            const stillSending = all.some(
+              (t) => t.direction === 'send' && (t.state === 'active' || t.state === 'queued')
+            );
+            if (!stillSending) {
+              setCompletionMsg('Your files have been sent successfully. You can safely close EtherShare.');
+              setShowCompletion(true);
+            }
+          } else if (typeof completion.files_received === 'number') {
+            const noun = completion.files_received === 1 ? 'file' : 'files';
+            setCompletionMsg(`Received ${completion.files_received} ${noun} successfully. You can find them in your receive folder.`);
             setShowCompletion(true);
           }
         });

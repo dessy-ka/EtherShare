@@ -196,7 +196,7 @@ export const Send: React.FC<SendProps> = ({
               disabled={sending || selectedFiles.length === 0 || !selectedPeerID}
               onClick={onSend}
             >
-              {sending ? 'Sending…' : 'Send files →'}
+              {sending ? 'Preparing transfer…' : 'Send files →'}
             </button>
           </div>
         </div>

@@ -582,6 +582,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				Status:     string(transfer.StateActive),
 			})
 
+			s.emitEvent("transfer:started", t)
 			progressCh := make(chan transfer.TransferProgress, 32)
 			go func() {
 				for p := range progressCh {
