@@ -6,7 +6,7 @@ import { Send } from './pages/Send';
 import { AllTransfers } from './pages/AllTransfers';
 import { Receive } from './pages/Receive';
 import { ReceivedFiles } from './pages/ReceivedFiles';
-import { Settings } from './pages/Settings';
+import { Settings, type AccentColor, type Appearance } from './pages/Settings';
 import { bridge } from './services/wailsBridge';
 import type {
   IncomingRequest,
@@ -37,7 +37,8 @@ export const App: React.FC = () => {
   const [completionMsg, setCompletionMsg] = useState('');
   const [showCompletion, setShowCompletion] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
-  const [appearance, setAppearance] = useState<'system' | 'light' | 'dark'>('system');
+  const [appearance, setAppearance] = useState<Appearance>('system');
+  const [accentColor, setAccentColor] = useState<AccentColor>('blue');
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -46,19 +47,23 @@ export const App: React.FC = () => {
     }, 2600);
   }, []);
 
-  // Apply theme
+  // Apply the saved appearance and accent palette, following OS changes in system mode.
   useEffect(() => {
     const root = document.documentElement;
-    if (appearance === 'dark') {
-      root.setAttribute('data-theme', 'dark');
-    } else if (appearance === 'light') {
-      root.removeAttribute('data-theme');
-    } else {
-      const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      if (dark) root.setAttribute('data-theme', 'dark');
-      else root.removeAttribute('data-theme');
-    }
-  }, [appearance]);
+    const systemPreference = window.matchMedia('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const resolvedTheme = appearance === 'system'
+        ? (systemPreference.matches ? 'dark' : 'light')
+        : appearance;
+      root.setAttribute('data-theme', resolvedTheme);
+      root.setAttribute('data-accent', accentColor);
+    };
+
+    applyTheme();
+    if (appearance !== 'system') return;
+    systemPreference.addEventListener('change', applyTheme);
+    return () => systemPreference.removeEventListener('change', applyTheme);
+  }, [appearance, accentColor]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -78,6 +83,14 @@ export const App: React.FC = () => {
       setTransfers(tr || []);
       setIncomingReqs(reqs || []);
       setTrustedDevices(td || []);
+      const savedAppearance = cfg?.appearance;
+      if (savedAppearance === 'system' || savedAppearance === 'light' || savedAppearance === 'dark') {
+        setAppearance(savedAppearance);
+      }
+      const savedAccentColor = cfg?.accent_color;
+      if (savedAccentColor === 'blue' || savedAccentColor === 'violet' || savedAccentColor === 'teal' || savedAccentColor === 'amber') {
+        setAccentColor(savedAccentColor as AccentColor);
+      }
       setSettings(cfg || {});
     } catch {
       // ignore when running outside Wails
@@ -211,6 +224,16 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleChangeAppearance = (value: Appearance) => {
+    setAppearance(value);
+    void handleUpdateSetting('appearance', value);
+  };
+
+  const handleChangeAccentColor = (value: AccentColor) => {
+    setAccentColor(value);
+    void handleUpdateSetting('accent_color', value);
+  };
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -304,7 +327,9 @@ export const App: React.FC = () => {
               showToast('Device trust removed.');
             }}
             appearance={appearance}
-            onChangeAppearance={setAppearance}
+            onChangeAppearance={handleChangeAppearance}
+            accentColor={accentColor}
+            onChangeAccentColor={handleChangeAccentColor}
           />
         )}
       </main>

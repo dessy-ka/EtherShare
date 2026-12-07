@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import type { NetworkStatus, TrustedDevice } from '../types/ethershare';
 import { DiagnosticsPanel } from '../components/DiagnosticsPanel';
 
+export type Appearance = 'system' | 'light' | 'dark';
+export type AccentColor = 'blue' | 'violet' | 'teal' | 'amber';
+
 interface SettingsProps {
   settings: Record<string, string>;
   networkStatus: NetworkStatus | null;
@@ -9,8 +12,10 @@ interface SettingsProps {
   onUpdateSetting: (key: string, value: string) => void;
   onChangeReceiveDir: () => void;
   onRevokeTrust: (deviceID: string) => void;
-  appearance: 'system' | 'light' | 'dark';
-  onChangeAppearance: (val: 'system' | 'light' | 'dark') => void;
+  appearance: Appearance;
+  onChangeAppearance: (val: Appearance) => void;
+  accentColor: AccentColor;
+  onChangeAccentColor: (val: AccentColor) => void;
 }
 
 type SettingsTab = 'general' | 'network' | 'devices' | 'storage' | 'about';
@@ -24,6 +29,8 @@ export const Settings: React.FC<SettingsProps> = ({
   onRevokeTrust,
   appearance,
   onChangeAppearance,
+  accentColor,
+  onChangeAccentColor,
 }) => {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -62,17 +69,10 @@ export const Settings: React.FC<SettingsProps> = ({
                 <small>Name shown to nearby computers</small>
               </div>
               <input
+                className="setting-input"
                 type="text"
                 value={settings['device_name'] || ''}
                 onChange={(e) => onUpdateSetting('device_name', e.target.value)}
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: 7,
-                  border: '1px solid var(--border-panel)',
-                  background: 'var(--bg-input)',
-                  color: 'var(--text-primary)',
-                  fontSize: 11,
-                }}
               />
             </div>
 
@@ -106,21 +106,42 @@ export const Settings: React.FC<SettingsProps> = ({
                 <small>Choose how EtherShare looks</small>
               </div>
               <select
+                className="setting-select"
                 value={appearance}
-                onChange={(e) => onChangeAppearance(e.target.value as 'system' | 'light' | 'dark')}
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: 7,
-                  border: '1px solid var(--border-panel)',
-                  background: 'var(--bg-input)',
-                  color: 'var(--text-primary)',
-                  fontSize: 11,
-                }}
+                onChange={(e) => onChangeAppearance(e.target.value as Appearance)}
+
               >
                 <option value="system">System default</option>
                 <option value="light">Light</option>
                 <option value="dark">Dark</option>
               </select>
+            </div>
+            <div className="settingrow accent-setting">
+              <div>
+                <strong>Accent color</strong>
+                <small>Choose one of four colors</small>
+              </div>
+              <div className="accent-picker" role="group" aria-label="Accent color">
+                {[
+                  { value: 'blue', label: 'Blue', swatch: '#2563eb' },
+                  { value: 'violet', label: 'Violet', swatch: '#6c4cd3' },
+                  { value: 'teal', label: 'Teal', swatch: '#0b7f71' },
+                  { value: 'amber', label: 'Amber', swatch: '#9a5b06' },
+                ].map((color) => (
+                  <button
+                    key={color.value}
+                    type="button"
+                    className="accent-choice"
+                    aria-label={color.label + ' accent'}
+                    aria-pressed={accentColor === color.value}
+                    title={color.label}
+                    onClick={() => onChangeAccentColor(color.value as AccentColor)}
+                  >
+                    <span className="accent-swatch" style={{ backgroundColor: color.swatch }} />
+                    <span>{color.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -134,7 +155,7 @@ export const Settings: React.FC<SettingsProps> = ({
                 <strong>Preferred connection</strong>
                 <small>Automatically use a physical Ethernet adapter</small>
               </div>
-              <b style={{ fontSize: 11 }}>Automatic</b>
+              <b style={{ fontSize: 'var(--text-sm)' }}>Automatic</b>
             </div>
 
             <div className="settingrow">
@@ -219,7 +240,7 @@ export const Settings: React.FC<SettingsProps> = ({
             <div className="muted">Simple, direct peer-to-peer file transfers over Ethernet.</div>
             <div className="settingrow">
               <strong>Application version</strong>
-              <span style={{ fontSize: 11 }}>0.7.0 (LFTP v1)</span>
+              <span style={{ fontSize: 'var(--text-sm)' }}>0.7.0 (LFTP v1)</span>
             </div>
           </div>
         )}

@@ -52,7 +52,7 @@ export const Receive: React.FC<ReceiveProps> = ({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <div className="deviceicon">💻</div>
                   <div>
-                    <b style={{ fontSize: 11 }}>{req.sender_name}</b>
+                    <b style={{ fontSize: 'var(--text-sm)' }}>{req.sender_name}</b>
                     <div className="muted">
                       {req.file_count} file(s) · {formatBytes(req.total_size)}
                       {req.trusted ? ' · Trusted' : ''}
