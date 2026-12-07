@@ -1,5 +1,8 @@
-# Build output
-build/
+# Wails build output (keep build configuration and platform task files tracked)
+build/bin/
+*.syso
+build/windows/nsis/*-installer.exe
+build/windows/msix/*.msix
 dist/
 
 # Go

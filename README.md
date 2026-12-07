@@ -63,9 +63,10 @@ ethershare/
 ### Prerequisites
 
 - Windows 11 (64-bit)
-- Go 1.23+
+- Go 1.27.4+
 - Node.js 20+
-- Wails v3 CLI
+- pnpm
+- Wails v3.1.0 CLI (`go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`)
 
 ### Development
 
@@ -79,6 +80,8 @@ wails3 dev
 # Build for production
 wails3 build
 ```
+
+The Wails development configuration and task files are tracked under `Taskfile.yml` and `build/`. Use the Wails v3.1.0 CLI with this project. Do not remove those source files; only generated binaries under `build/bin/` are ignored.
 
 ### Firewall Setup (Admin required, one-time)
 

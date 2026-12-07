@@ -1,0 +1,27 @@
+version: '3'
+
+vars:
+  APP_NAME: "ethershare"
+  BIN_DIR: "build/bin"
+  PACKAGE_MANAGER: '{{.PACKAGE_MANAGER | default "pnpm"}}'
+  VITE_PORT: '{{.WAILS_VITE_PORT | default 9245}}'
+
+includes:
+  common: ./build/Taskfile.yml
+  windows: ./build/windows/Taskfile.yml
+
+tasks:
+  build:
+    summary: Builds EtherShare for Windows
+    cmds:
+      - task: windows:build
+
+  run:
+    summary: Runs the built EtherShare application
+    cmds:
+      - task: windows:run
+
+  dev:
+    summary: Runs EtherShare in development mode
+    cmds:
+      - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}

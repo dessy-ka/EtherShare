@@ -30,7 +30,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="side">
       <div className="brand">
-        <div className="mark">⇄</div>
+        <img className="mark" src="/ethershare-logo.png" alt="" aria-hidden="true" />
         <span className="brandname">EtherShare</span>
       </div>
 

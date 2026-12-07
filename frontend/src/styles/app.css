@@ -108,12 +108,9 @@ button:disabled {
 .mark {
   width: 32px;
   height: 32px;
-  border-radius: 10px;
-  background: #3478f6;
-  display: grid;
-  place-items: center;
-  color: #ffffff;
-  font-size: 18px;
+  object-fit: contain;
+  image-rendering: pixelated;
+  flex: 0 0 32px;
 }
 
 .nav {
