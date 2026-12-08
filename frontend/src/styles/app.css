@@ -1383,3 +1383,83 @@ button:disabled {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Content cards use surface contrast instead of outlines. */
+.panel,
+.device,
+.device.selected,
+.filerow,
+.request,
+.completion-modal,
+.diag-box {
+  border: 0;
+}
+
+/* Ethernet connection status in the sidebar */
+.sidebottom {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.network-indicator {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  color: #a1aab8;
+}
+
+.network-indicator svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.network-indicator.connected {
+  color: #35c58a;
+}
+
+.network-indicator.connected::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  opacity: 0;
+  animation: networkPulse 1.8s ease-out infinite;
+}
+
+.network-indicator.searching {
+  color: #f59e0b;
+}
+
+@keyframes networkPulse {
+  0% { transform: scale(0.8); opacity: 0.55; }
+  100% { transform: scale(1.8); opacity: 0; }
+}
+
+.version {
+  flex-basis: 100%;
+  margin-top: 3px;
+}
+
+@media (max-width: 760px) {
+  .sidebottom .status-label,
+  .sidebottom .version {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .network-indicator.connected::after {
+    animation: none;
+  }
+}

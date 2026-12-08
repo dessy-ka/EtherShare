@@ -65,8 +65,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <span>Settings</span>
       </button>
       <div className="sidebottom">
-        <span className={`dot ${isReady ? '' : isSearching ? 'warn' : 'offline'}`} />
-        <span>{statusText}</span>
+        <span
+          className={`network-indicator ${isReady ? 'connected' : isSearching ? 'searching' : 'offline'}`}
+          aria-label={statusText}
+          title={statusText}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 3v3M16 3v3M7 6h10v5l-2 2H9l-2-2V6Z" />
+            <path d="M10 9v1M14 9v1M12 13v2a3 3 0 0 0 6 0v-1" />
+          </svg>
+        </span>
+        <span className="status-label">{statusText}</span>
         <div className="version">EtherShare {'\u00b7'} v0.7</div>
       </div>
     </aside>
