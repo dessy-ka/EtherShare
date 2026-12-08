@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import type { NetworkStatus, TrustedDevice } from '../types/ethershare';
 import { DiagnosticsPanel } from '../components/DiagnosticsPanel';
+import { AppearanceDropdown } from '../components/AppearanceDropdown';
+import { HardDrive, Info, Laptop, Network, SlidersHorizontal } from 'lucide-react';
 
 export type Appearance = 'system' | 'light' | 'dark';
-export type AccentColor = 'blue' | 'violet' | 'teal' | 'amber';
+export type ColorTheme = 'blue' | 'violet' | 'teal' | 'amber';
+export type ThemeMode = 'classic' | 'palette';
 
 interface SettingsProps {
   settings: Record<string, string>;
@@ -14,8 +17,9 @@ interface SettingsProps {
   onRevokeTrust: (deviceID: string) => void;
   appearance: Appearance;
   onChangeAppearance: (val: Appearance) => void;
-  accentColor: AccentColor;
-  onChangeAccentColor: (val: AccentColor) => void;
+  themeMode: ThemeMode;
+  colorTheme: ColorTheme;
+  onChangeColorTheme: (val: ColorTheme) => void;
 }
 
 type SettingsTab = 'general' | 'network' | 'devices' | 'storage' | 'about';
@@ -29,8 +33,9 @@ export const Settings: React.FC<SettingsProps> = ({
   onRevokeTrust,
   appearance,
   onChangeAppearance,
-  accentColor,
-  onChangeAccentColor,
+  themeMode,
+  colorTheme,
+  onChangeColorTheme,
 }) => {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -40,23 +45,53 @@ export const Settings: React.FC<SettingsProps> = ({
 
   return (
     <div className="fade-in settinggrid">
-      <div className="panel settingsmenu">
-        <div className={tab === 'general' ? 'active' : ''} onClick={() => setTab('general')}>
-          General
-        </div>
-        <div className={tab === 'network' ? 'active' : ''} onClick={() => setTab('network')}>
-          Network
-        </div>
-        <div className={tab === 'devices' ? 'active' : ''} onClick={() => setTab('devices')}>
-          Trusted devices
-        </div>
-        <div className={tab === 'storage' ? 'active' : ''} onClick={() => setTab('storage')}>
-          Storage
-        </div>
-        <div className={tab === 'about' ? 'active' : ''} onClick={() => setTab('about')}>
-          About
-        </div>
-      </div>
+      <nav className="panel settingsmenu" aria-label="Settings sections">
+        <button
+          type="button"
+          className={`settings-tab ${tab === 'general' ? 'active' : ''}`}
+          aria-current={tab === 'general' ? 'page' : undefined}
+          onClick={() => setTab('general')}
+        >
+          <SlidersHorizontal size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>General</span>
+        </button>
+        <button
+          type="button"
+          className={`settings-tab ${tab === 'network' ? 'active' : ''}`}
+          aria-current={tab === 'network' ? 'page' : undefined}
+          onClick={() => setTab('network')}
+        >
+          <Network size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>Network</span>
+        </button>
+        <button
+          type="button"
+          className={`settings-tab ${tab === 'devices' ? 'active' : ''}`}
+          aria-current={tab === 'devices' ? 'page' : undefined}
+          onClick={() => setTab('devices')}
+        >
+          <Laptop size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>Trusted devices</span>
+        </button>
+        <button
+          type="button"
+          className={`settings-tab ${tab === 'storage' ? 'active' : ''}`}
+          aria-current={tab === 'storage' ? 'page' : undefined}
+          onClick={() => setTab('storage')}
+        >
+          <HardDrive size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>Storage</span>
+        </button>
+        <button
+          type="button"
+          className={`settings-tab ${tab === 'about' ? 'active' : ''}`}
+          aria-current={tab === 'about' ? 'page' : undefined}
+          onClick={() => setTab('about')}
+        >
+          <Info size={18} strokeWidth={1.9} aria-hidden="true" />
+          <span>About</span>
+        </button>
+      </nav>
 
       <div className="panel">
         {tab === 'general' && (
@@ -103,42 +138,36 @@ export const Settings: React.FC<SettingsProps> = ({
             <div className="settingrow">
               <div>
                 <strong>Appearance</strong>
-                <small>Choose how EtherShare looks</small>
+                <small>{themeMode === 'classic' ? 'Original light/dark appearance' : 'Select to return to original light/dark'}</small>
               </div>
-              <select
-                className="setting-select"
-                value={appearance}
-                onChange={(e) => onChangeAppearance(e.target.value as Appearance)}
-
-              >
-                <option value="system">System default</option>
-                <option value="light">Light</option>
-                <option value="dark">Dark</option>
-              </select>
+              <AppearanceDropdown value={appearance} onChange={onChangeAppearance} />
             </div>
             <div className="settingrow accent-setting">
               <div>
-                <strong>Accent color</strong>
-                <small>Choose one of four colors</small>
+                <strong>App colors</strong>
+                <small>{themeMode === 'palette' ? 'Custom color theme active' : 'Select a color to switch to the custom theme'}</small>
               </div>
-              <div className="accent-picker" role="group" aria-label="Accent color">
+              <div className="palette-picker" role="group" aria-label="App color themes">
                 {[
-                  { value: 'blue', label: 'Blue', swatch: '#2563eb' },
-                  { value: 'violet', label: 'Violet', swatch: '#6c4cd3' },
-                  { value: 'teal', label: 'Teal', swatch: '#0b7f71' },
-                  { value: 'amber', label: 'Amber', swatch: '#9a5b06' },
-                ].map((color) => (
+                  { value: 'blue', label: 'Blue', main: '#1717b8', accent: '#ff343d', accentName: 'coral' },
+                  { value: 'violet', label: 'Violet', main: '#7040d5', accent: '#f2b832', accentName: 'gold' },
+                  { value: 'teal', label: 'Teal', main: '#087e78', accent: '#ef8850', accentName: 'orange' },
+                  { value: 'amber', label: 'Amber', main: '#a85800', accent: '#276be8', accentName: 'blue' },
+                ].map((palette) => (
                   <button
-                    key={color.value}
+                    key={palette.value}
                     type="button"
-                    className="accent-choice"
-                    aria-label={color.label + ' accent'}
-                    aria-pressed={accentColor === color.value}
-                    title={color.label}
-                    onClick={() => onChangeAccentColor(color.value as AccentColor)}
+                    className="palette-choice"
+                    aria-label={`${palette.label} theme with ${palette.accentName} accent`}
+                    aria-pressed={themeMode === 'palette' && colorTheme === palette.value}
+                    title={`${palette.label} theme`}
+                    onClick={() => onChangeColorTheme(palette.value as ColorTheme)}
                   >
-                    <span className="accent-swatch" style={{ backgroundColor: color.swatch }} />
-                    <span>{color.label}</span>
+                    <span className="palette-swatch" aria-hidden="true">
+                      <span className="palette-main" style={{ backgroundColor: palette.main }} />
+                      <span className="palette-accent" style={{ backgroundColor: palette.accent }} />
+                    </span>
+                    <span>{palette.label}</span>
                   </button>
                 ))}
               </div>

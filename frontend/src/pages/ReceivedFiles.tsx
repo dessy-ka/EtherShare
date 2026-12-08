@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type { Transfer } from '../types/ethershare';
 import { TransferRow } from '../components/TransferRow';
+import { ArrowLeft } from 'lucide-react';
 
 interface ReceivedFilesProps {
   transfers: Transfer[];
@@ -46,7 +47,7 @@ export const ReceivedFiles: React.FC<ReceivedFilesProps> = ({
   return (
     <div className="fade-in">
       <button type="button" className="back" onClick={onBack}>
-        ← Back to Receive
+        <ArrowLeft size={16} aria-hidden="true" /> Back to Receive
       </button>
 
       <div className="transferhead">

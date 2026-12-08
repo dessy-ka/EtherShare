@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type { Transfer } from '../types/ethershare';
 import { TransferRow } from '../components/TransferRow';
+import { ArrowLeft } from 'lucide-react';
 
 interface AllTransfersProps {
   transfers: Transfer[];
@@ -45,7 +46,7 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
   return (
     <div className="fade-in">
       <button type="button" className="back" onClick={onBack}>
-        ← Back to Send
+        <ArrowLeft size={16} aria-hidden="true" /> Back to Send
       </button>
       <h1 className="pageheading">All Transfers</h1>
       <div className="muted">Monitor your active and previous file transfers.</div>

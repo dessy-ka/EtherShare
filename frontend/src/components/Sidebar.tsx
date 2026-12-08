@@ -1,4 +1,5 @@
 import React from 'react';
+import { ArrowDownLeft, ArrowUpRight, Settings } from 'lucide-react';
 import type { NetworkStatus } from '../types/ethershare';
 
 export type NavSection = 'send' | 'receive' | 'settings';
@@ -18,11 +19,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const isReady = networkStatus?.status === 'ready';
   const isSearching = !networkStatus || networkStatus.status === 'searching';
-
   const statusText = isReady
     ? 'Ethernet connected'
     : isSearching
-      ? 'Checking Ethernet…'
+      ? 'Checking Ethernet\u2026'
       : networkStatus?.status === 'no_cable'
         ? 'Cable disconnected'
         : 'No Ethernet link';
@@ -33,39 +33,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <img className="mark" src="/ethershare-logo.png" alt="" aria-hidden="true" />
         <span className="brandname">EtherShare</span>
       </div>
-
       <button
         type="button"
         className={`nav ${activeSection === 'send' ? 'active' : ''}`}
         onClick={() => onSelect('send')}
       >
-        <span className="ico">↗</span>
+        <span className="ico">
+          <ArrowUpRight size={18} strokeWidth={1.9} aria-hidden="true" />
+        </span>
         <span>Send</span>
       </button>
-
       <button
         type="button"
         className={`nav ${activeSection === 'receive' ? 'active' : ''}`}
         onClick={() => onSelect('receive')}
       >
-        <span className="ico">↙</span>
+        <span className="ico">
+          <ArrowDownLeft size={18} strokeWidth={1.9} aria-hidden="true" />
+        </span>
         <span>Receive</span>
         {incomingCount > 0 && <span className="nav-badge">{incomingCount}</span>}
       </button>
-
       <button
         type="button"
         className={`nav ${activeSection === 'settings' ? 'active' : ''}`}
         onClick={() => onSelect('settings')}
       >
-        <span className="ico">⚙</span>
+        <span className="ico">
+          <Settings size={18} strokeWidth={1.9} aria-hidden="true" />
+        </span>
         <span>Settings</span>
       </button>
-
       <div className="sidebottom">
         <span className={`dot ${isReady ? '' : isSearching ? 'warn' : 'offline'}`} />
         <span>{statusText}</span>
-        <div className="version">EtherShare · v0.7</div>
+        <div className="version">EtherShare {'\u00b7'} v0.7</div>
       </div>
     </aside>
   );
