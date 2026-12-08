@@ -267,6 +267,10 @@ export const App: React.FC = () => {
       <main className="main">
         {page === 'send' && (
           <Send
+            networkStatus={networkStatus}
+            onRefreshDevices={() => {
+              void refreshAll();
+            }}
             peers={peers}
             selectedPeerID={selectedPeerID}
             onSelectPeer={setSelectedPeerID}

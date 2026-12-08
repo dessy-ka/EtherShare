@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
-import type { PeerEndpoint, SelectedFileInfo, Transfer } from '../types/ethershare';
+import type { NetworkStatus, PeerEndpoint, SelectedFileInfo, Transfer } from '../types/ethershare';
+import { EmptyState } from '../components/EmptyState';
 import { formatBytes } from '../utils/format';
 import { FileTypeIcon } from '../components/FileTypeIcon';
-import { ArrowRight, Check, FilePlus2, FolderPlus, Monitor, Upload, X } from 'lucide-react';
+import { Activity, ArrowRight, Check, FilePlus2, FolderPlus, Monitor, RefreshCw, Upload, X } from 'lucide-react';
 import { TransferRow } from '../components/TransferRow';
 
 interface SendProps {
+  networkStatus: NetworkStatus | null;
+  onRefreshDevices: () => void | Promise<void>;
   peers: PeerEndpoint[];
   selectedPeerID: string;
   onSelectPeer: (id: string) => void;
@@ -26,6 +29,8 @@ interface SendProps {
 }
 
 export const Send: React.FC<SendProps> = ({
+  networkStatus,
+  onRefreshDevices,
   peers,
   selectedPeerID,
   onSelectPeer,
@@ -45,7 +50,16 @@ export const Send: React.FC<SendProps> = ({
   onCancel,
 }) => {
   const [dragOver, setDragOver] = useState(false);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
 
+  const refreshDevices = async () => {
+    setRefreshingDevices(true);
+    try {
+      await onRefreshDevices();
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
@@ -68,6 +82,46 @@ export const Send: React.FC<SendProps> = ({
   const outgoingActive = activeTransfers.filter(
     (t) => t.direction === 'send' && (t.state === 'active' || t.state === 'queued')
   );
+  const deviceEmptyCopy = (() => {
+    switch (networkStatus?.status) {
+      case 'ready':
+        return {
+          title: 'No devices found yet',
+          description: 'Connect the other computer to Ethernet and keep EtherShare open on both devices.',
+          showRefresh: true,
+        };
+      case 'no_cable':
+        return {
+          title: 'Connect an Ethernet cable',
+          description: 'Connect both computers over Ethernet to find nearby EtherShare devices.',
+          showRefresh: true,
+        };
+      case 'no_adapter':
+        return {
+          title: 'No Ethernet adapter found',
+          description: 'Check that an Ethernet adapter is available and enabled on this computer.',
+          showRefresh: true,
+        };
+      case 'no_address':
+        return {
+          title: 'Ethernet address unavailable',
+          description: 'Check the Ethernet adapter settings, then refresh the device list.',
+          showRefresh: true,
+        };
+      case 'error':
+        return {
+          title: 'Network discovery needs attention',
+          description: networkStatus.error_message || 'Check your Ethernet connection, then try refreshing.',
+          showRefresh: true,
+        };
+      default:
+        return {
+          title: 'Searching for nearby devices',
+          description: 'Keep EtherShare open on both computers while they search over Ethernet.',
+          showRefresh: networkStatus?.status !== 'searching',
+        };
+    }
+  })();
 
   return (
     <div className="fade-in">
@@ -75,10 +129,29 @@ export const Send: React.FC<SendProps> = ({
         {/* Choose Device */}
         <div className="panel">
           <div className="heading">Choose Device</div>
-          {peers.length === 0 ? (
-            <div className="muted" style={{ marginTop: 10 }}>
-              Searching for nearby computers running EtherShare over Ethernet…
-            </div>
+          <div className={`stable-content-region device-list-region ${peers.length === 0 ? 'is-empty' : 'has-items'}`}>
+            {peers.length === 0 ? (
+            <EmptyState
+              compact
+              icon={Monitor}
+              title={deviceEmptyCopy.title}
+              description={deviceEmptyCopy.description}
+              action={deviceEmptyCopy.showRefresh ? (
+                <button
+                  type="button"
+                  className="secondary empty-state-refresh"
+                  onClick={refreshDevices}
+                  disabled={refreshingDevices}
+                >
+                  <RefreshCw
+                    size={15}
+                    className={refreshingDevices ? 'refresh-spinning' : ''}
+                    aria-hidden="true"
+                  />
+                  {refreshingDevices ? 'Refreshing…' : 'Refresh devices'}
+                </button>
+              ) : undefined}
+            />
           ) : (
             <div className="devices">
               {peers.map((p) => {
@@ -116,6 +189,7 @@ export const Send: React.FC<SendProps> = ({
               })}
             </div>
           )}
+          </div>
         </div>
 
         {/* Choose What to Send */}
@@ -228,10 +302,14 @@ export const Send: React.FC<SendProps> = ({
           </button>
         </div>
         <div className="muted">Transfers currently in progress.</div>
-        {outgoingActive.length === 0 ? (
-          <div className="muted" style={{ marginTop: 12 }}>
-            No active outgoing transfers.
-          </div>
+        <div className={`stable-content-region ${outgoingActive.length === 0 ? 'is-empty' : 'has-items'}`}>
+          {outgoingActive.length === 0 ? (
+          <EmptyState
+            compact
+            icon={Activity}
+            title="No active transfers"
+            description="Transfers you send will show their progress here."
+          />
         ) : (
           outgoingActive.slice(0, 3).map((t) => (
             <TransferRow
@@ -242,7 +320,8 @@ export const Send: React.FC<SendProps> = ({
               onCancel={onCancel}
             />
           ))
-        )}
+          )}
+        </div>
       </div>
     </div>
   );
