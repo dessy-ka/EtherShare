@@ -106,6 +106,3 @@ The Wails development configuration and task files are tracked under `Taskfile.y
 4. **Reliability & Security** — Resume, reconnect, hardening
 5. **Cross-Platform** — Linux and macOS support (future)
 
-## License
-
-TBD
