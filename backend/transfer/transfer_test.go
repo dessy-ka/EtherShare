@@ -2,11 +2,13 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"ethershare/backend/connection"
 	"ethershare/backend/files"
 	"ethershare/backend/protocol"
 	"github.com/google/uuid"
@@ -76,7 +78,7 @@ func TestSendAndReceiveRoundTrip(t *testing.T) {
 
 	go func() {
 		sn := NewSender(64*1024, nil)
-		errCh <- sn.Send(context.Background(), c1, tr, nil, nil)
+		errCh <- sn.SendSession(context.Background(), connection.NewSession(c1, "outbound", nil), tr, nil, nil)
 	}()
 
 	for i := 0; i < 2; i++ {
@@ -203,5 +205,108 @@ func TestTempPathNoCollision(t *testing.T) {
 	p2 := sw.TempPathFor(tid, 2, "a_b/c.txt")
 	if p1 == p2 {
 		t.Fatalf("expected distinct temp paths, both were %s", p1)
+	}
+}
+
+func TestReceiverPausePreservesPartialAndClosesFile(t *testing.T) {
+	tmp := t.TempDir()
+	source := filepath.Join(tmp, "pause.bin")
+	payload := []byte("0123456789abcdef")
+	if err := os.WriteFile(source, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := files.BuildManifest("sender", "PC", []string{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := &protocol.FileOfferMessage{TransferID: manifest.TransferID, SenderID: manifest.SenderID, ProtocolVersion: manifest.ProtocolVersion, Files: manifest.Files, TotalSize: manifest.TotalSize}
+	dstDir, tempDir := filepath.Join(tmp, "dst"), filepath.Join(tmp, "temp")
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	type receiveResult struct{ err error }
+	resultCh := make(chan receiveResult, 1)
+	go func() {
+		rc := NewReceiver(dstDir, tempDir, "rename", nil)
+		_, receiveErr := rc.Receive(context.Background(), reader, offer, nil, nil)
+		resultCh <- receiveResult{err: receiveErr}
+	}()
+	fileID := manifest.Files[0].FileID
+	writeErr := make(chan error, 1)
+	go func() {
+		if err := protocol.WriteFrame(writer, &protocol.Frame{MsgType: protocol.MsgFileData, FileID: fileID, Offset: 0, Payload: payload[:7]}); err != nil {
+			writeErr <- err
+			return
+		}
+		pause, err := protocol.NewJSONFrame(protocol.MsgTransferPause, manifest.TransferID, protocol.TransferStatusMessage{TransferID: manifest.TransferID, Status: "paused"})
+		if err == nil {
+			err = protocol.WriteFrame(writer, pause)
+		}
+		writeErr <- err
+	}()
+	if err := (<-resultCh).err; !errors.Is(err, ErrTransferPaused) {
+		t.Fatalf("Receive error = %v, want ErrTransferPaused", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
+	}
+	sw, err := files.NewSafeWriter(dstDir, tempDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialPath := sw.TempPathFor(manifest.TransferID, fileID, manifest.Files[0].RelativePath)
+	got, err := os.ReadFile(partialPath)
+	if err != nil {
+		t.Fatalf("partial file was not preserved or remained open: %v", err)
+	}
+	if string(got) != string(payload[:7]) {
+		t.Fatalf("partial content = %q, want %q", got, payload[:7])
+	}
+	if offset := sw.PartialOffset(manifest.TransferID, fileID, manifest.Files[0].RelativePath, int64(len(payload))); offset != 7 {
+		t.Fatalf("partial offset = %d, want 7", offset)
+	}
+}
+
+func TestReceiverRetrySkipsAlreadyPublishedFile(t *testing.T) {
+	tmp := t.TempDir()
+	source := filepath.Join(tmp, "done.bin")
+	if err := os.WriteFile(source, []byte("complete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := files.BuildManifest("sender", "PC", []string{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(tmp, "destination.bin")
+	if err := os.WriteFile(destination, []byte("complete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offer := &protocol.FileOfferMessage{TransferID: manifest.TransferID, SenderID: manifest.SenderID, ProtocolVersion: manifest.ProtocolVersion, Files: manifest.Files, TotalSize: manifest.TotalSize}
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	resultCh := make(chan *TransferResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		result, receiveErr := NewReceiver(filepath.Join(tmp, "dst"), filepath.Join(tmp, "temp"), "rename", nil).ReceiveWithCompleted(context.Background(), reader, offer, nil, map[uint32]string{manifest.Files[0].FileID: destination}, nil)
+		resultCh <- result
+		errCh <- receiveErr
+	}()
+	complete, err := protocol.NewJSONFrame(protocol.MsgTransferComplete, manifest.TransferID, protocol.TransferStatusMessage{TransferID: manifest.TransferID, Status: "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.WriteFrame(writer, complete); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	result := <-resultCh
+	if result.FilesReceived != 1 || len(result.SavedPaths) != 1 || result.SavedPaths[0] != destination {
+		t.Fatalf("completed retry result = %+v", result)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "dst", "done.bin")); !os.IsNotExist(err) {
+		t.Fatalf("retry wrote a duplicate file to destination: err=%v", err)
 	}
 }

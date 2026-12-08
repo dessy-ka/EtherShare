@@ -67,6 +67,11 @@ func (rc *Receiver) ComputeResumeOffsets(offer *protocol.FileOfferMessage) map[u
 // Receive reads LFTP frames from r for the validated offer and writes files to disk.
 // Temp files are opened lazily per FileID and finalized as each file completes to bound open file handles.
 func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.FileOfferMessage, resumeOffsets map[uint32]int64, progressCh chan<- TransferProgress) (*TransferResult, error) {
+	return rc.ReceiveWithCompleted(ctx, r, offer, resumeOffsets, nil, progressCh)
+}
+
+// ReceiveWithCompleted resumes partial files and skips verified files already published for this transfer.
+func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer *protocol.FileOfferMessage, resumeOffsets map[uint32]int64, completedPaths map[uint32]string, progressCh chan<- TransferProgress) (*TransferResult, error) {
 	if err := files.ValidateManifest(offer); err != nil {
 		return nil, fmt.Errorf("invalid manifest: %w", err)
 	}
@@ -87,10 +92,14 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 			off = resumeOffsets[entry.FileID]
 		}
 		totalReceived += off
-		fileMap[entry.FileID] = &openReceiveFile{
-			entry:   entry,
-			written: off,
+		rf := &openReceiveFile{entry: entry, written: off}
+		if path := completedPaths[entry.FileID]; path != "" {
+			rf.finalized = true
+			rf.savedPath = path
+			rf.written = entry.SizeBytes
+			totalReceived += entry.SizeBytes - off
 		}
+		fileMap[entry.FileID] = rf
 	}
 
 	cleanupAll := func() {
@@ -153,22 +162,37 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 		return nil
 	}
 
-	result := &TransferResult{
-		TransferID: offer.TransferID,
+	result := &TransferResult{TransferID: offer.TransferID}
+	for _, rf := range fileMap {
+		if rf.finalized {
+			result.FilesReceived++
+			result.TotalBytes += rf.entry.SizeBytes
+			result.SavedPaths = append(result.SavedPaths, rf.savedPath)
+		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			cleanupAll()
-			return nil, ctx.Err()
+			for _, rf := range fileMap {
+				if rf.tempFile != nil && !rf.finalized {
+					_ = rf.tempFile.Preserve()
+					rf.tempFile = nil
+				}
+			}
+			return result, ctx.Err()
 		default:
 		}
 
 		frame, err := protocol.ReadFrame(r)
 		if err != nil {
-			cleanupAll()
-			return nil, fmt.Errorf("read frame: %w", err)
+			for _, rf := range fileMap {
+				if rf.tempFile != nil && !rf.finalized {
+					_ = rf.tempFile.Preserve()
+					rf.tempFile = nil
+				}
+			}
+			return result, fmt.Errorf("read frame: %w", err)
 		}
 
 		switch frame.MsgType {
@@ -220,18 +244,20 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 			}
 
 			if progressCh != nil {
-				select {
-				case progressCh <- TransferProgress{
-					TransferID:       offer.TransferID,
-					FileID:           frame.FileID,
-					BytesTransferred: totalReceived,
-					TotalBytes:       offer.TotalSize,
-					SpeedBps:         tracker.GetSpeed(),
-					ETASeconds:       tracker.GetETA(offer.TotalSize, totalReceived),
-					Percentage:       tracker.GetPercentage(offer.TotalSize, totalReceived),
-					State:            StateActive,
-				}:
-				default:
+				state := StateActive
+				completedPath := ""
+				if rf.finalized {
+					state = StateCompleted
+					completedPath = rf.savedPath
+				}
+				p := TransferProgress{TransferID: offer.TransferID, FileID: frame.FileID, BytesTransferred: totalReceived, TotalBytes: offer.TotalSize, SpeedBps: tracker.GetSpeed(), ETASeconds: tracker.GetETA(offer.TotalSize, totalReceived), Percentage: tracker.GetPercentage(offer.TotalSize, totalReceived), State: state, SavedPath: completedPath}
+				if rf.finalized {
+					progressCh <- p
+				} else {
+					select {
+					case progressCh <- p:
+					default:
+					}
 				}
 			}
 
@@ -240,14 +266,16 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 			return nil, fmt.Errorf("transfer cancelled by sender")
 
 		case protocol.MsgTransferPause:
-			// Preserve partial temp files for resume; just close open handles cleanly
 			for _, rf := range fileMap {
 				if rf.tempFile != nil && !rf.finalized {
-					// Flush without aborting
+					if err := rf.tempFile.Preserve(); err != nil {
+						cleanupAll()
+						return nil, err
+					}
 					rf.tempFile = nil
 				}
 			}
-			return nil, fmt.Errorf("transfer paused")
+			return nil, ErrTransferPaused
 
 		case protocol.MsgTransferComplete:
 			for _, rf := range fileMap {
@@ -265,6 +293,9 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 				result.FilesReceived++
 				result.TotalBytes += rf.written
 				result.SavedPaths = append(result.SavedPaths, rf.savedPath)
+				if progressCh != nil {
+					progressCh <- TransferProgress{TransferID: offer.TransferID, FileID: rf.entry.FileID, BytesTransferred: totalReceived, TotalBytes: offer.TotalSize, Percentage: 100, State: StateCompleted, SavedPath: rf.savedPath}
+				}
 			}
 
 			result.Duration = time.Since(started)

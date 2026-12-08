@@ -168,6 +168,21 @@ func (t *TempFile) Finalize(overwritePolicy string) (string, error) {
 	return target, nil
 }
 
+// Preserve flushes and closes a partial file while leaving it available for resume.
+func (t *TempFile) Preserve() error {
+	if t.file == nil {
+		return nil
+	}
+	if err := t.file.Sync(); err != nil {
+		_ = t.file.Close()
+		t.file = nil
+		return err
+	}
+	err := t.file.Close()
+	t.file = nil
+	return err
+}
+
 // Abort closes and deletes the temporary file.
 func (t *TempFile) Abort() error {
 	if t.file != nil {
@@ -180,7 +195,7 @@ func (t *TempFile) Abort() error {
 }
 
 // CleanupOrphans removes abandoned .ethershare.tmp files in tempDir.
-func CleanupOrphans(tempDir string) error {
+func CleanupOrphans(tempDir string, keepTransferIDs ...string) error {
 	entries, err := os.ReadDir(tempDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -188,8 +203,22 @@ func CleanupOrphans(tempDir string) error {
 		}
 		return err
 	}
+	keep := make(map[string]struct{}, len(keepTransferIDs))
+	for _, id := range keepTransferIDs {
+		keep[SanitizeFileName(id)+"_"] = struct{}{}
+	}
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), TempFileSuffix) {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), TempFileSuffix) {
+			continue
+		}
+		preserve := false
+		for prefix := range keep {
+			if strings.HasPrefix(e.Name(), prefix) {
+				preserve = true
+				break
+			}
+		}
+		if !preserve {
 			_ = os.Remove(filepath.Join(tempDir, e.Name()))
 		}
 	}

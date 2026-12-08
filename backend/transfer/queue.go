@@ -46,6 +46,20 @@ func (q *Queue) Add(t *Transfer) error {
 	return nil
 }
 
+// Upsert replaces a transfer snapshot while preserving its queue position.
+func (q *Queue) Upsert(t *Transfer) error {
+	if t == nil || t.ID == "" {
+		return fmt.Errorf("invalid transfer")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, exists := q.transfers[t.ID]; !exists {
+		q.order = append(q.order, t.ID)
+	}
+	q.transfers[t.ID] = t
+	return nil
+}
+
 // Get returns a transfer by ID.
 func (q *Queue) Get(id string) (*Transfer, bool) {
 	q.mu.RLock()

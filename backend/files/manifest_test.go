@@ -58,3 +58,26 @@ func TestValidateManifestRejectsDuplicateFileID(t *testing.T) {
 		t.Fatal("expected ValidateManifest to reject duplicate FileID")
 	}
 }
+
+func TestBuildManifestRejectsDuplicateSelectedBasenames(t *testing.T) {
+	root := t.TempDir()
+	left := filepath.Join(root, "left")
+	right := filepath.Join(root, "right")
+	if err := os.MkdirAll(left, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(right, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(left, "duplicate.txt")
+	second := filepath.Join(right, "duplicate.txt")
+	if err := os.WriteFile(first, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte("two"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildManifest("sender", "PC", []string{first, second}); err == nil {
+		t.Fatal("expected duplicate destination paths to be rejected before sending")
+	}
+}

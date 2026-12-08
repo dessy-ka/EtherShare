@@ -1,9 +1,14 @@
 package transfer
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // TransferState represents the lifecycle state of a file transfer.
 type TransferState string
+
+var ErrTransferPaused = errors.New("transfer paused")
 
 const (
 	StatePending     TransferState = "pending"
@@ -58,6 +63,7 @@ type TransferProgress struct {
 	ETASeconds       int64         `json:"eta_seconds"`
 	Percentage       float64       `json:"percentage"`
 	State            TransferState `json:"state"`
+	SavedPath        string        `json:"saved_path,omitempty"`
 }
 
 // FileError records a per-file failure during transfer.

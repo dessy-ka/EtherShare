@@ -132,6 +132,12 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 	if len(entries) == 0 {
 		return nil, ErrManifestEmpty
 	}
+	if err := ValidateManifest(&protocol.FileOfferMessage{
+		SenderID: senderID, SenderName: senderName, ProtocolVersion: protocol.ProtocolVersion,
+		Files: entries, TotalSize: totalSize,
+	}); err != nil {
+		return nil, fmt.Errorf("invalid selection: %w", err)
+	}
 
 	return &Manifest{
 		TransferID:      uuid.NewString(),
