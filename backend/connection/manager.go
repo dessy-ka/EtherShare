@@ -14,11 +14,11 @@ type Manager struct {
 	dialer   *Dialer
 	logger   *slog.Logger
 
-	mu          sync.RWMutex
-	sessions    map[string]*Session // keyed by Session.ID
-	onNew       []func(*Session)
-	cancel      context.CancelFunc
-	running     bool
+	mu       sync.RWMutex
+	sessions map[string]*Session // keyed by Session.ID
+	onNew    []func(*Session)
+	cancel   context.CancelFunc
+	running  bool
 }
 
 // NewManager creates a new connection Manager.

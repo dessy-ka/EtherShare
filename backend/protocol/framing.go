@@ -13,8 +13,8 @@ import (
 const (
 	// HeaderSize: msg_type(1) + transfer_id(16) + file_id(4) + offset(8) + payload_len(4) = 33 bytes
 	HeaderSize        = 33
-	MaxControlPayload = 65536     // 64 KiB for control messages
-	MaxDataPayload    = 4194304   // 4 MiB for FILE_DATA chunks
+	MaxControlPayload = 65536   // 64 KiB for control messages
+	MaxDataPayload    = 4194304 // 4 MiB for FILE_DATA chunks
 )
 
 var (

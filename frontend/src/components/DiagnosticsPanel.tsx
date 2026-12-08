@@ -31,7 +31,7 @@ export const DiagnosticsPanel: React.FC = () => {
   return (
     <div className="diag-box">
       <div className="transferhead">
-        <strong style={{ fontSize: 12 }}>Network &amp; Firewall Diagnostics</strong>
+        <strong style={{ fontSize: 'var(--text-sm)' }}>Network &amp; Firewall Diagnostics</strong>
         <button type="button" className="mini-btn" onClick={refresh} disabled={loading}>
           {loading ? 'Refreshing…' : 'Refresh'}
         </button>

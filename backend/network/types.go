@@ -58,12 +58,12 @@ type InterfaceEvent struct {
 type NetworkState string
 
 const (
-	StateSearching   NetworkState = "searching"
-	StateReady       NetworkState = "ready"
-	StateNoCable     NetworkState = "no_cable"
-	StateNoAdapter   NetworkState = "no_adapter"
-	StateNoAddress   NetworkState = "no_address"
-	StateError       NetworkState = "error"
+	StateSearching NetworkState = "searching"
+	StateReady     NetworkState = "ready"
+	StateNoCable   NetworkState = "no_cable"
+	StateNoAdapter NetworkState = "no_adapter"
+	StateNoAddress NetworkState = "no_address"
+	StateError     NetworkState = "error"
 )
 
 // NetworkStatus summarizes the active adapter, all discovered adapters, and readiness.

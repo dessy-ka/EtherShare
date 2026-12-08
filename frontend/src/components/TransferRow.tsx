@@ -1,6 +1,8 @@
 import React from 'react';
 import type { Transfer } from '../types/ethershare';
-import { fileIcon, formatBytes, formatETA, formatSpeed } from '../utils/format';
+import { formatBytes, formatETA, formatSpeed } from '../utils/format';
+import { FileTypeIcon } from './FileTypeIcon';
+import { Folder, Pause, Play, X } from 'lucide-react';
 
 interface TransferRowProps {
   transfer: Transfer;
@@ -25,11 +27,6 @@ export const TransferRow: React.FC<TransferRowProps> = ({
         ? `${transfer.files[0].name} + ${transfer.files.length - 1} more`
         : 'File transfer';
 
-  const icon =
-    transfer.files && transfer.files.length > 1
-      ? '📁'
-      : fileIcon(title);
-
   const verb =
     transfer.direction === 'send'
       ? isActive
@@ -45,7 +42,13 @@ export const TransferRow: React.FC<TransferRowProps> = ({
 
   return (
     <div className="transfer">
-      <div className="transfericon">{icon}</div>
+      <div className="transfericon">
+        {transfer.files && transfer.files.length > 1 ? (
+          <Folder size={19} strokeWidth={1.9} aria-hidden="true" />
+        ) : (
+          <FileTypeIcon name={title} />
+        )}
+      </div>
       <div className="transferbody">
         <div className="transfername">{title}</div>
         <div className="transferdest">{verb}</div>
@@ -76,17 +79,17 @@ export const TransferRow: React.FC<TransferRowProps> = ({
           <div className="row-actions">
             {isActive && onPause && (
               <button type="button" className="mini-btn" onClick={() => onPause(transfer.id)}>
-                Pause
+                <Pause size={14} aria-hidden="true" /> Pause
               </button>
             )}
             {transfer.state === 'paused' && onResume && (
               <button type="button" className="mini-btn" onClick={() => onResume(transfer.id)}>
-                Resume
+                <Play size={14} aria-hidden="true" /> Resume
               </button>
             )}
             {onCancel && (
               <button type="button" className="mini-btn" onClick={() => onCancel(transfer.id)}>
-                Cancel
+                <X size={14} aria-hidden="true" /> Cancel
               </button>
             )}
           </div>

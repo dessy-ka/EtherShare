@@ -95,12 +95,12 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({ peer, onClose, onP
                 background: 'var(--bg-input)',
                 color: 'var(--text-primary)',
                 textAlign: 'center',
-                fontSize: 18,
+                fontSize: 'var(--text-lg)',
                 letterSpacing: 4,
                 fontWeight: 700,
               }}
             />
-            {error && <div style={{ color: '#c65b43', fontSize: 11, marginTop: 8 }}>{error}</div>}
+            {error && <div style={{ color: '#c65b43', fontSize: 'var(--text-sm)', marginTop: 8 }}>{error}</div>}
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 16 }}>
               <button type="button" className="secondary" onClick={onClose}>
                 Cancel
@@ -118,7 +118,7 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({ peer, onClose, onP
                 borderRadius: 10,
                 background: 'var(--accent-soft)',
                 color: 'var(--accent-text)',
-                fontSize: 24,
+                fontSize: 'var(--text-xl)',
                 fontWeight: 800,
                 letterSpacing: 5,
               }}

@@ -5,13 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:dev": "tsc && vite build --minify false --mode development",
     "build": "tsc && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
     "@wailsio/runtime": "^3.0.0-alpha.0",
+    "lucide-react": "^1.88.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "react-hot-toast": "^2.6.1"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

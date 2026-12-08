@@ -8,12 +8,12 @@ import (
 
 // NDIS and Windows interface constants (kept OS-agnostic here for scoring & unit testing).
 const (
-	IfTypeEthernetCSMACD        uint32 = 6
-	IfOperStatusUp              uint32 = 1
-	MediaConnectStateConnected  uint32 = 1
-	NdisMedium802_3             uint32 = 0
-	NdisPhysicalMediumUnspec    uint32 = 0
-	NdisPhysicalMedium802_3     uint32 = 14
+	IfTypeEthernetCSMACD       uint32 = 6
+	IfOperStatusUp             uint32 = 1
+	MediaConnectStateConnected uint32 = 1
+	NdisMedium802_3            uint32 = 0
+	NdisPhysicalMediumUnspec   uint32 = 0
+	NdisPhysicalMedium802_3    uint32 = 14
 )
 
 // MIB_IF_ROW2.InterfaceAndOperStatusFlags uint8 bitmasks (Appendix C.8).

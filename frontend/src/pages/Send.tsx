@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import type { PeerEndpoint, SelectedFileInfo, Transfer } from '../types/ethershare';
-import { fileIcon, formatBytes } from '../utils/format';
+import { formatBytes } from '../utils/format';
+import { FileTypeIcon } from '../components/FileTypeIcon';
+import { ArrowRight, Check, FilePlus2, FolderPlus, Monitor, Upload, X } from 'lucide-react';
 import { TransferRow } from '../components/TransferRow';
 
 interface SendProps {
@@ -84,7 +86,9 @@ export const Send: React.FC<SendProps> = ({
                     className={`device ${isSelected ? 'selected' : ''}`}
                     onClick={() => onSelectPeer(p.device_id)}
                   >
-                    <div className="deviceicon">🖥️</div>
+                    <div className="deviceicon">
+                      <Monitor size={19} strokeWidth={1.9} aria-hidden="true" />
+                    </div>
                     <div className="deviceinfo">
                       <div className="devicename">{p.device_name}</div>
                       <div className="devicestatus">
@@ -102,7 +106,7 @@ export const Send: React.FC<SendProps> = ({
                         {p.trusted ? 'Paired' : 'Pair'}
                       </button>
                     </div>
-                    <div className="check">{isSelected ? '✓' : ''}</div>
+                    <div className="check">{isSelected && <Check size={17} strokeWidth={2.2} aria-hidden="true" />}</div>
                   </div>
                 );
               })}
@@ -117,10 +121,10 @@ export const Send: React.FC<SendProps> = ({
             {selectedFiles.length > 0 && (
               <div style={{ display: 'flex', gap: 8 }}>
                 <button type="button" className="secondary" onClick={onBrowseFolder}>
-                  ＋ Add folder
+                  <FolderPlus size={16} aria-hidden="true" /> Add folder
                 </button>
                 <button type="button" className="primary" onClick={onBrowseFiles}>
-                  ＋ Choose files
+                  <FilePlus2 size={16} aria-hidden="true" /> Choose files
                 </button>
               </div>
             )}
@@ -141,15 +145,17 @@ export const Send: React.FC<SendProps> = ({
           >
             {selectedFiles.length === 0 ? (
               <div className="empty">
-                <div className="uploadicon">↑</div>
+                <div className="uploadicon">
+                  <Upload size={22} strokeWidth={1.9} aria-hidden="true" />
+                </div>
                 <strong>Drag files here</strong>
                 <p>or browse your computer to select files or folders</p>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" className="primary" onClick={onBrowseFiles}>
-                    Choose files
+                    <FilePlus2 size={16} aria-hidden="true" /> Choose files
                   </button>
                   <button type="button" className="secondary" onClick={onBrowseFolder}>
-                    Choose folder
+                    <FolderPlus size={16} aria-hidden="true" /> Choose folder
                   </button>
                 </div>
               </div>
@@ -157,7 +163,9 @@ export const Send: React.FC<SendProps> = ({
               <div className="files">
                 {selectedFiles.map((f, idx) => (
                   <div key={`${f.path}-${idx}`} className="filerow">
-                    <div className="fileicon">{fileIcon(f.name, f.is_dir)}</div>
+                    <div className="fileicon">
+                      <FileTypeIcon name={f.name} isDirectory={f.is_dir} />
+                    </div>
                     <div className="filemeta">
                       <strong title={f.name}>{f.name}</strong>
                       <small>{f.is_dir ? 'Folder' : formatBytes(f.size)}</small>
@@ -168,7 +176,7 @@ export const Send: React.FC<SendProps> = ({
                       aria-label="Remove file"
                       onClick={() => onRemoveFile(idx)}
                     >
-                      ×
+                      <X size={16} strokeWidth={2} aria-hidden="true" />
                     </button>
                   </div>
                 ))}
@@ -196,7 +204,11 @@ export const Send: React.FC<SendProps> = ({
               disabled={sending || selectedFiles.length === 0 || !selectedPeerID}
               onClick={onSend}
             >
-              {sending ? 'Sending…' : 'Send files →'}
+              {sending ? (
+                'Preparing transfer\u2026'
+              ) : (
+                <>Send files <ArrowRight size={16} aria-hidden="true" /></>
+              )}
             </button>
           </div>
         </div>
@@ -207,7 +219,7 @@ export const Send: React.FC<SendProps> = ({
         <div className="transferhead">
           <div className="heading">Active Transfers</div>
           <button type="button" className="linkbutton" onClick={onViewAllTransfers}>
-            View all transfers →
+            View all transfers <ArrowRight size={15} aria-hidden="true" />
           </button>
         </div>
         <div className="muted">Transfers currently in progress.</div>

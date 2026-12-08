@@ -2,6 +2,7 @@ import React from 'react';
 import type { IncomingRequest, Transfer } from '../types/ethershare';
 import { formatBytes } from '../utils/format';
 import { TransferRow } from '../components/TransferRow';
+import { ArrowRight, Check, Laptop, X } from 'lucide-react';
 
 interface ReceiveProps {
   requests: IncomingRequest[];
@@ -50,9 +51,11 @@ export const Receive: React.FC<ReceiveProps> = ({
             requests.map((req) => (
               <div key={req.transfer_id} className="request">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div className="deviceicon">💻</div>
+                  <div className="deviceicon">
+                    <Laptop size={19} strokeWidth={1.9} aria-hidden="true" />
+                  </div>
                   <div>
-                    <b style={{ fontSize: 11 }}>{req.sender_name}</b>
+                    <b style={{ fontSize: 'var(--text-sm)' }}>{req.sender_name}</b>
                     <div className="muted">
                       {req.file_count} file(s) · {formatBytes(req.total_size)}
                       {req.trusted ? ' · Trusted' : ''}
@@ -70,14 +73,14 @@ export const Receive: React.FC<ReceiveProps> = ({
                     className="primary"
                     onClick={() => onAccept(req.transfer_id)}
                   >
-                    Accept transfer
+                    <Check size={16} aria-hidden="true" /> Accept transfer
                   </button>
                   <button
                     type="button"
                     className="secondary"
                     onClick={() => onDecline(req.transfer_id)}
                   >
-                    Decline
+                    <X size={16} aria-hidden="true" /> Decline
                   </button>
                 </div>
               </div>
@@ -124,7 +127,7 @@ export const Receive: React.FC<ReceiveProps> = ({
         <div className="transferhead">
           <div className="heading">Active Transfers</div>
           <button type="button" className="linkbutton" onClick={onViewReceivedFiles}>
-            View received files →
+            View received files <ArrowRight size={15} aria-hidden="true" />
           </button>
         </div>
         <div className="muted">Transfers currently being received.</div>
