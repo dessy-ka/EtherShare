@@ -311,6 +311,25 @@ button:disabled {
   border-radius: 10px;
 }
 
+/* Keep the sidebar surface stable while reflecting the selected palette on its controls. */
+[data-theme='palette'] .nav:hover:not(.active) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+[data-theme='palette'] .nav.active {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+[data-theme='palette'] .nav.active:hover {
+  background: var(--accent-hover);
+}
+
+[data-theme='palette'] .nav-badge {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
 .sidebottom {
   margin-top: auto;
   border-top: 1px solid #29364b;
