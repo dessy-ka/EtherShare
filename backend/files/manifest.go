@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -132,6 +133,8 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 	if len(entries) == 0 {
 		return nil, ErrManifestEmpty
 	}
+
+	entries, sourcePaths, totalSize = resolveDestinationCollisions(entries, sourcePaths)
 	if err := ValidateManifest(&protocol.FileOfferMessage{
 		SenderID: senderID, SenderName: senderName, ProtocolVersion: protocol.ProtocolVersion,
 		Files: entries, TotalSize: totalSize,
@@ -148,6 +151,66 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 		TotalSize:       totalSize,
 		SourcePaths:     sourcePaths,
 	}, nil
+}
+
+// resolveDestinationCollisions keeps same-path files with identical content once and
+// gives differing content a deterministic, non-conflicting filename.
+func resolveDestinationCollisions(entries []protocol.ManifestEntry, sources map[uint32]string) ([]protocol.ManifestEntry, map[uint32]string, int64) {
+	type selectedFile struct {
+		entry  protocol.ManifestEntry
+		source string
+	}
+	resolved := make([]selectedFile, 0, len(entries))
+	byPath := make(map[string]int, len(entries))
+	for _, entry := range entries {
+		source := sources[entry.FileID]
+		key := strings.ToLower(entry.RelativePath)
+		if existingIndex, exists := byPath[key]; exists {
+			existing := resolved[existingIndex].entry
+			if existing.SizeBytes == entry.SizeBytes && existing.SHA256 == entry.SHA256 {
+				continue
+			}
+			dir, base := path.Split(entry.RelativePath)
+			ext := path.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			for suffix := 2; ; suffix++ {
+				candidate := path.Join(dir, fmt.Sprintf("%s (%d)%s", stem, suffix, ext))
+				candidateKey := strings.ToLower(candidate)
+				if occupiedIndex, occupied := byPath[candidateKey]; occupied {
+					occupiedEntry := resolved[occupiedIndex].entry
+					if occupiedEntry.SizeBytes == entry.SizeBytes && occupiedEntry.SHA256 == entry.SHA256 {
+						entry.RelativePath = candidate
+						key = candidateKey
+						break
+					}
+					continue
+				}
+				entry.RelativePath = candidate
+				key = candidateKey
+				break
+			}
+			if existingIndex, exists := byPath[key]; exists {
+				existing := resolved[existingIndex].entry
+				if existing.SizeBytes == entry.SizeBytes && existing.SHA256 == entry.SHA256 {
+					continue
+				}
+			}
+		}
+		entry.FileID = uint32(len(resolved) + 1)
+		byPath[key] = len(resolved)
+		resolved = append(resolved, selectedFile{entry: entry, source: source})
+	}
+	finalEntries := make([]protocol.ManifestEntry, 0, len(resolved))
+	finalSources := make(map[uint32]string, len(resolved))
+	var total int64
+	for i, selected := range resolved {
+		entry := selected.entry
+		entry.FileID = uint32(i + 1)
+		finalEntries = append(finalEntries, entry)
+		finalSources[entry.FileID] = selected.source
+		total += entry.SizeBytes
+	}
+	return finalEntries, finalSources, total
 }
 
 // ValidateManifest validates an untrusted incoming FileOfferMessage.

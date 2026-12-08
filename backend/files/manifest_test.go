@@ -59,25 +59,62 @@ func TestValidateManifestRejectsDuplicateFileID(t *testing.T) {
 	}
 }
 
-func TestBuildManifestRejectsDuplicateSelectedBasenames(t *testing.T) {
+func TestBuildManifestDeduplicatesIdenticalSelectedBasenames(t *testing.T) {
+	first, second := makeDuplicateNamedFiles(t, []byte("same content"), []byte("same content"))
+	manifest, err := BuildManifest("sender", "PC", []string{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Files) != 1 {
+		t.Fatalf("identical same-name files produced %d entries, want 1", len(manifest.Files))
+	}
+	if manifest.TotalSize != int64(len("same content")) {
+		t.Fatalf("total size = %d, want one file's size", manifest.TotalSize)
+	}
+	if got := manifest.SourcePaths[manifest.Files[0].FileID]; got != first {
+		t.Fatalf("kept source %q, want first selected file %q", got, first)
+	}
+}
+
+func TestBuildManifestRenamesDifferentContentWithSameBasename(t *testing.T) {
+	first, second := makeDuplicateNamedFiles(t, []byte("first"), []byte("different second content"))
+	manifest, err := BuildManifest("sender", "PC", []string{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Files) != 2 {
+		t.Fatalf("got %d entries, want 2", len(manifest.Files))
+	}
+	if got, want := manifest.Files[0].RelativePath, "duplicate.txt"; got != want {
+		t.Fatalf("first path = %q, want %q", got, want)
+	}
+	if got, want := manifest.Files[1].RelativePath, "duplicate (2).txt"; got != want {
+		t.Fatalf("second path = %q, want %q", got, want)
+	}
+	if got := manifest.SourcePaths[manifest.Files[0].FileID]; got != first {
+		t.Fatalf("first source = %q, want %q", got, first)
+	}
+	if got := manifest.SourcePaths[manifest.Files[1].FileID]; got != second {
+		t.Fatalf("second source = %q, want %q", got, second)
+	}
+}
+
+func makeDuplicateNamedFiles(t *testing.T, leftData, rightData []byte) (string, string) {
+	t.Helper()
 	root := t.TempDir()
-	left := filepath.Join(root, "left")
-	right := filepath.Join(root, "right")
+	left, right := filepath.Join(root, "left"), filepath.Join(root, "right")
 	if err := os.MkdirAll(left, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(right, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	first := filepath.Join(left, "duplicate.txt")
-	second := filepath.Join(right, "duplicate.txt")
-	if err := os.WriteFile(first, []byte("one"), 0o600); err != nil {
+	first, second := filepath.Join(left, "duplicate.txt"), filepath.Join(right, "duplicate.txt")
+	if err := os.WriteFile(first, leftData, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(second, []byte("two"), 0o600); err != nil {
+	if err := os.WriteFile(second, rightData, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := BuildManifest("sender", "PC", []string{first, second}); err == nil {
-		t.Fatal("expected duplicate destination paths to be rejected before sending")
-	}
+	return first, second
 }
