@@ -55,3 +55,6 @@ temp/
 coverage/
 *.cover
 *.coverprofile
+
+# Task runner cache
+.task/checksum/
