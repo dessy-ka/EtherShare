@@ -134,6 +134,21 @@ func (m *Manager) GetTLSConfig(requireTrusted bool) (*tls.Config, error) {
 	return NewTLSConfig(id, requireTrusted, trusted)
 }
 
+// GetTLSConfigForPeer builds a TLS 1.3 configuration pinned to a specific trusted peer DeviceID.
+func (m *Manager) GetTLSConfigForPeer(expectedDeviceID string) (*tls.Config, error) {
+	m.mu.RLock()
+	id := m.identity
+	m.mu.RUnlock()
+
+	trusted, _ := m.trustStore.GetAllTrusted()
+	cfg, err := NewTLSConfig(id, true, trusted)
+	if err != nil {
+		return nil, err
+	}
+	cfg.VerifyPeerCertificate = VerifyPeerCertificateForID(trusted, expectedDeviceID)
+	return cfg, nil
+}
+
 // GeneratePairingCode creates an 8-digit pairing code with the given timeout.
 func (m *Manager) GeneratePairingCode(timeout time.Duration) (string, time.Time, error) {
 	return m.pairing.GenerateCode(timeout)

@@ -2,7 +2,11 @@ package connection
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -92,6 +96,26 @@ func (s *Session) Conn() net.Conn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.conn
+}
+
+// PeerCertFingerprint returns the SHA-256 hex fingerprint of the peer's TLS Ed25519 certificate.
+func (s *Session) PeerCertFingerprint() (string, error) {
+	s.mu.Lock()
+	tc := s.tlsConn
+	s.mu.Unlock()
+	if tc == nil {
+		return "", fmt.Errorf("session is not upgraded to TLS")
+	}
+	certs := tc.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", fmt.Errorf("peer presented no TLS certificate")
+	}
+	pub, ok := certs[0].PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return "", fmt.Errorf("peer certificate does not use Ed25519 public key")
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Send writes a protocol Frame safely to the session.

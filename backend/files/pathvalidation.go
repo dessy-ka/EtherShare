@@ -3,6 +3,7 @@ package files
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -85,8 +86,8 @@ func ValidatePath(relativePath string) error {
 	return nil
 }
 
-// ValidateDestination resolves destRoot and relativePath canonically and ensures
-// the resulting path stays strictly inside destRoot.
+// ValidateDestination resolves destRoot and relativePath canonically (including symlinks
+// and junctions on any existing ancestors) and ensures the resulting path stays strictly inside destRoot.
 func ValidateDestination(destRoot string, relativePath string) (string, error) {
 	if err := ValidatePath(relativePath); err != nil {
 		return "", err
@@ -97,16 +98,53 @@ func ValidateDestination(destRoot string, relativePath string) (string, error) {
 		return "", fmt.Errorf("resolve destination root: %w", err)
 	}
 	cleanRoot := filepath.Clean(absRoot)
+	if evalRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		cleanRoot = evalRoot
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("resolve destination root symlinks: %w", err)
+	}
 
-	joined := filepath.Join(cleanRoot, filepath.FromSlash(strings.ReplaceAll(relativePath, "\\", "/")))
-	cleanTarget := filepath.Clean(joined)
+	relOS := filepath.FromSlash(strings.ReplaceAll(relativePath, "\\", "/"))
+	cleanTarget := filepath.Clean(filepath.Join(cleanRoot, relOS))
 
-	rel, err := filepath.Rel(cleanRoot, cleanTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if !isWithinRoot(cleanRoot, cleanTarget) {
 		return "", ErrDestinationEscape
 	}
 
+	// Walk each existing intermediate path component under cleanRoot and reject symlinks/reparse points.
+	cur := cleanRoot
+	parts := strings.Split(relOS, string(filepath.Separator))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", fmt.Errorf("inspect destination path: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", ErrDestinationEscape
+		}
+		if evalCur, err := filepath.EvalSymlinks(cur); err == nil {
+			if !isWithinRoot(cleanRoot, evalCur) {
+				return "", ErrDestinationEscape
+			}
+		}
+	}
+
 	return cleanTarget, nil
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // SanitizeFileName replaces characters invalid on Windows with underscores.

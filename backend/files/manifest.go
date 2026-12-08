@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	MaxManifestFiles = 10000
+	MaxManifestFiles      = 10000
+	MaxManifestTotalBytes = int64(100) << 30 // 100 GiB aggregate cap
 )
 
 var (
@@ -31,6 +32,7 @@ type Manifest struct {
 	ProtocolVersion uint16                   `json:"protocol_version"`
 	Files           []protocol.ManifestEntry `json:"files"`
 	TotalSize       int64                    `json:"total_size"`
+	SourcePaths     map[uint32]string        `json:"-"`
 }
 
 // BuildManifest walks the selected file/folder paths, computes SHA-256 for each file,
@@ -41,6 +43,7 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 	}
 
 	var entries []protocol.ManifestEntry
+	sourcePaths := make(map[uint32]string)
 	var totalSize int64
 	var fileID uint32 = 1
 
@@ -69,6 +72,7 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 				SHA256:       sum,
 				Type:         "file",
 			})
+			sourcePaths[fileID] = p
 			totalSize += info.Size()
 			fileID++
 			if len(entries) > MaxManifestFiles {
@@ -112,6 +116,7 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 				SHA256:       sum,
 				Type:         "file",
 			})
+			sourcePaths[fileID] = cur
 			totalSize += fi.Size()
 			fileID++
 			if len(entries) > MaxManifestFiles {
@@ -135,6 +140,7 @@ func BuildManifest(senderID, senderName string, selectedPaths []string) (*Manife
 		ProtocolVersion: protocol.ProtocolVersion,
 		Files:           entries,
 		TotalSize:       totalSize,
+		SourcePaths:     sourcePaths,
 	}, nil
 }
 
@@ -148,7 +154,15 @@ func ValidateManifest(offer *protocol.FileOfferMessage) error {
 	}
 	var sum int64
 	seen := make(map[string]struct{}, len(offer.Files))
+	seenIDs := make(map[uint32]struct{}, len(offer.Files))
 	for _, f := range offer.Files {
+		if f.FileID == 0 {
+			return fmt.Errorf("%w: zero file_id for %q", ErrInvalidPath, f.RelativePath)
+		}
+		if _, dupID := seenIDs[f.FileID]; dupID {
+			return fmt.Errorf("%w: duplicate file_id %d", ErrInvalidPath, f.FileID)
+		}
+		seenIDs[f.FileID] = struct{}{}
 		if err := ValidatePath(f.RelativePath); err != nil {
 			return err
 		}
@@ -164,6 +178,9 @@ func ValidateManifest(offer *protocol.FileOfferMessage) error {
 	}
 	if sum != offer.TotalSize {
 		return ErrSizeMismatch
+	}
+	if sum > MaxManifestTotalBytes {
+		return fmt.Errorf("%w: total size %d exceeds maximum %d", ErrInvalidPath, sum, MaxManifestTotalBytes)
 	}
 	return nil
 }

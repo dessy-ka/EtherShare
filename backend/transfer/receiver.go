@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	"os"
 	"time"
 
 	"ethershare/backend/files"
@@ -40,14 +41,32 @@ func NewReceiver(destDir, tempDir, overwritePolicy string, logger *slog.Logger) 
 }
 
 type openReceiveFile struct {
-	entry    protocol.ManifestEntry
-	tempFile *files.TempFile
-	hasher   hash.Hash
-	written  int64
+	entry     protocol.ManifestEntry
+	tempFile  *files.TempFile
+	hasher    hash.Hash
+	written   int64
+	finalized bool
+	savedPath string
+}
+
+// ComputeResumeOffsets inspects tempDir for valid partial files matching offer.
+func (rc *Receiver) ComputeResumeOffsets(offer *protocol.FileOfferMessage) map[uint32]int64 {
+	writer, err := files.NewSafeWriter(rc.destDir, rc.tempDir, rc.logger)
+	if err != nil {
+		return nil
+	}
+	offsets := make(map[uint32]int64)
+	for _, entry := range offer.Files {
+		if off := writer.PartialOffset(offer.TransferID, entry.FileID, entry.RelativePath, entry.SizeBytes); off > 0 {
+			offsets[entry.FileID] = off
+		}
+	}
+	return offsets
 }
 
 // Receive reads LFTP frames from r for the validated offer and writes files to disk.
-func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.FileOfferMessage, progressCh chan<- TransferProgress) (*TransferResult, error) {
+// Temp files are opened lazily per FileID and finalized as each file completes to bound open file handles.
+func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.FileOfferMessage, resumeOffsets map[uint32]int64, progressCh chan<- TransferProgress) (*TransferResult, error) {
 	if err := files.ValidateManifest(offer); err != nil {
 		return nil, fmt.Errorf("invalid manifest: %w", err)
 	}
@@ -61,28 +80,79 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 	tracker := NewProgressTracker()
 	fileMap := make(map[uint32]*openReceiveFile, len(offer.Files))
 
+	var totalReceived int64
+	for _, entry := range offer.Files {
+		var off int64
+		if resumeOffsets != nil {
+			off = resumeOffsets[entry.FileID]
+		}
+		totalReceived += off
+		fileMap[entry.FileID] = &openReceiveFile{
+			entry:   entry,
+			written: off,
+		}
+	}
+
 	cleanupAll := func() {
 		for _, rf := range fileMap {
-			if rf.tempFile != nil {
+			if rf.tempFile != nil && !rf.finalized {
 				_ = rf.tempFile.Abort()
+				rf.tempFile = nil
 			}
 		}
 	}
 
-	for _, entry := range offer.Files {
-		tf, err := writer.CreateTempFile(offer.TransferID, entry.RelativePath)
+	ensureOpen := func(rf *openReceiveFile) error {
+		if rf.tempFile != nil {
+			return nil
+		}
+		resume := rf.written > 0
+		tf, offset, err := writer.CreateTempFile(offer.TransferID, rf.entry.FileID, rf.entry.RelativePath, resume)
 		if err != nil {
-			cleanupAll()
-			return nil, err
+			return err
 		}
-		fileMap[entry.FileID] = &openReceiveFile{
-			entry:    entry,
-			tempFile: tf,
-			hasher:   sha256.New(),
+		h := sha256.New()
+		if resume && offset > 0 {
+			if existing, err := os.Open(tf.Path()); err == nil {
+				buf := make([]byte, 32*1024)
+				_, _ = io.CopyBuffer(h, io.LimitReader(existing, offset), buf)
+				_ = existing.Close()
+			}
+			rf.written = offset
 		}
+		rf.tempFile = tf
+		rf.hasher = h
+		return nil
 	}
 
-	var totalReceived int64
+	finalizeEntry := func(rf *openReceiveFile) error {
+		if rf.finalized {
+			return nil
+		}
+		if err := ensureOpen(rf); err != nil {
+			return err
+		}
+		if rf.written != rf.entry.SizeBytes {
+			_ = rf.tempFile.Abort()
+			rf.tempFile = nil
+			return fmt.Errorf("incomplete file: got %d of %d bytes", rf.written, rf.entry.SizeBytes)
+		}
+		actualHash := hex.EncodeToString(rf.hasher.Sum(nil))
+		if rf.entry.SHA256 != "" && actualHash != rf.entry.SHA256 {
+			_ = rf.tempFile.Abort()
+			rf.tempFile = nil
+			return fmt.Errorf("SHA-256 checksum mismatch")
+		}
+		savedPath, err := rf.tempFile.Finalize(rc.overwritePolicy)
+		rf.tempFile = nil
+		if err != nil {
+			return err
+		}
+		rf.finalized = true
+		rf.savedPath = savedPath
+		return nil
+	}
+
 	result := &TransferResult{
 		TransferID: offer.TransferID,
 	}
@@ -111,6 +181,14 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 				cleanupAll()
 				return nil, fmt.Errorf("received data for unknown file_id %d", frame.FileID)
 			}
+			if rf.finalized {
+				cleanupAll()
+				return nil, fmt.Errorf("received extra data for already completed file_id %d", frame.FileID)
+			}
+			if err := ensureOpen(rf); err != nil {
+				cleanupAll()
+				return nil, err
+			}
 			if frame.Offset != rf.written {
 				cleanupAll()
 				return nil, fmt.Errorf("unexpected chunk offset %d (expected %d) for %s", frame.Offset, rf.written, rf.entry.RelativePath)
@@ -129,6 +207,17 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 			rf.written += int64(n)
 			totalReceived += int64(n)
 			tracker.Update(int64(n))
+
+			// Close and publish immediately once this file reaches its full size
+			if rf.written == rf.entry.SizeBytes {
+				if err := finalizeEntry(rf); err != nil {
+					cleanupAll()
+					return nil, err
+				}
+				result.FilesReceived++
+				result.TotalBytes += rf.written
+				result.SavedPaths = append(result.SavedPaths, rf.savedPath)
+			}
 
 			if progressCh != nil {
 				select {
@@ -151,32 +240,21 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 			return nil, fmt.Errorf("transfer cancelled by sender")
 
 		case protocol.MsgTransferPause:
+			// Preserve partial temp files for resume; just close open handles cleanly
+			for _, rf := range fileMap {
+				if rf.tempFile != nil && !rf.finalized {
+					// Flush without aborting
+					rf.tempFile = nil
+				}
+			}
 			return nil, fmt.Errorf("transfer paused")
 
 		case protocol.MsgTransferComplete:
-			// Verify SHA-256 of every file before publishing
 			for _, rf := range fileMap {
-				if rf.written != rf.entry.SizeBytes {
-					_ = rf.tempFile.Abort()
-					result.Errors = append(result.Errors, FileError{
-						FileID:       rf.entry.FileID,
-						RelativePath: rf.entry.RelativePath,
-						Error:        fmt.Sprintf("incomplete file: got %d of %d bytes", rf.written, rf.entry.SizeBytes),
-					})
+				if rf.finalized {
 					continue
 				}
-				actualHash := hex.EncodeToString(rf.hasher.Sum(nil))
-				if rf.entry.SHA256 != "" && actualHash != rf.entry.SHA256 {
-					_ = rf.tempFile.Abort()
-					result.Errors = append(result.Errors, FileError{
-						FileID:       rf.entry.FileID,
-						RelativePath: rf.entry.RelativePath,
-						Error:        "SHA-256 checksum mismatch",
-					})
-					continue
-				}
-				savedPath, err := rf.tempFile.Finalize(rc.overwritePolicy)
-				if err != nil {
+				if err := finalizeEntry(rf); err != nil {
 					result.Errors = append(result.Errors, FileError{
 						FileID:       rf.entry.FileID,
 						RelativePath: rf.entry.RelativePath,
@@ -186,7 +264,7 @@ func (rc *Receiver) Receive(ctx context.Context, r io.Reader, offer *protocol.Fi
 				}
 				result.FilesReceived++
 				result.TotalBytes += rf.written
-				result.SavedPaths = append(result.SavedPaths, savedPath)
+				result.SavedPaths = append(result.SavedPaths, rf.savedPath)
 			}
 
 			result.Duration = time.Since(started)

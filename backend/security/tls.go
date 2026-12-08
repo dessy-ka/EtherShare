@@ -89,9 +89,15 @@ func NewTLSConfig(identity *DeviceIdentity, requireTrusted bool, trustedPeers []
 // VerifyPeerCertificate verifies that the presented certificate's Ed25519 public key
 // matches one of the pinned TrustedPeers.
 func VerifyPeerCertificate(trustedPeers []TrustedPeer) func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	pinned := make(map[string]struct{}, len(trustedPeers))
+	return VerifyPeerCertificateForID(trustedPeers, "")
+}
+
+// VerifyPeerCertificateForID verifies that the presented certificate's Ed25519 public key
+// matches a pinned TrustedPeer (and if expectedDeviceID is non-empty, matches that specific peer).
+func VerifyPeerCertificateForID(trustedPeers []TrustedPeer, expectedDeviceID string) func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+	pinned := make(map[string]string, len(trustedPeers))
 	for _, p := range trustedPeers {
-		pinned[p.Fingerprint] = struct{}{}
+		pinned[p.Fingerprint] = p.DeviceID
 	}
 
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -108,8 +114,12 @@ func VerifyPeerCertificate(trustedPeers []TrustedPeer) func(rawCerts [][]byte, v
 		}
 		sum := sha256.Sum256(pub)
 		fp := hex.EncodeToString(sum[:])
-		if _, trusted := pinned[fp]; !trusted {
+		pinnedID, trusted := pinned[fp]
+		if !trusted {
 			return fmt.Errorf("%w: %s", ErrUntrustedPeerCert, fp)
+		}
+		if expectedDeviceID != "" && pinnedID != expectedDeviceID {
+			return fmt.Errorf("%w: certificate belongs to %s, expected %s", ErrUntrustedPeerCert, pinnedID, expectedDeviceID)
 		}
 		return nil
 	}

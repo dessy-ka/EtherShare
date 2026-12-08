@@ -49,12 +49,16 @@ export const Send: React.FC<SendProps> = ({
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
-    const dropped = Array.from(e.dataTransfer.files || []).map((f) => ({
-      path: (f as File & { path?: string }).path || f.name,
-      name: f.name,
-      size: f.size,
-      is_dir: false,
-    }));
+    // In Wails v3, native WindowFilesDropped provides full OS paths via files:dropped.
+    // Only use DOM File.path if present (non-Wails fallback).
+    const dropped = Array.from(e.dataTransfer.files || [])
+      .filter((f) => Boolean((f as File & { path?: string }).path))
+      .map((f) => ({
+        path: (f as File & { path?: string }).path!,
+        name: f.name,
+        size: f.size,
+        is_dir: false,
+      }));
     if (dropped.length > 0) {
       onAddFiles(dropped);
     }
@@ -131,6 +135,7 @@ export const Send: React.FC<SendProps> = ({
           </div>
 
           <div
+            data-file-drop-target=""
             className={`drop ${dragOver ? 'over' : ''}`}
             onDragOver={(e) => {
               e.preventDefault();

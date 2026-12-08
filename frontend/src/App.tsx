@@ -163,6 +163,12 @@ export const App: React.FC = () => {
       bridge.on('transfer:error', () => {
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
       }),
+      bridge.on('files:dropped', (raw) => {
+        const dropped = raw as SelectedFileInfo[];
+        if (dropped && dropped.length > 0) {
+          setSelectedFiles((prev) => [...prev, ...dropped]);
+        }
+      }),
     ];
 
     return () => {
@@ -287,6 +293,16 @@ export const App: React.FC = () => {
             onBack={() => setPage('send')}
             onPause={(id) => bridge.pauseTransfer(id)}
             onResume={(id) => bridge.resumeTransfer(id)}
+            onRetry={async (id) => {
+              try {
+                await bridge.retryTransfer(id);
+                showToast('Retrying transfer.');
+                const list = await bridge.getActiveTransfers();
+                setTransfers(list || []);
+              } catch (e) {
+                showToast(String(e));
+              }
+            }}
             onCancel={(id) => bridge.cancelTransfer(id)}
           />
         )}

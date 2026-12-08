@@ -8,6 +8,7 @@ interface AllTransfersProps {
   onBack: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
+  onRetry: (id: string) => void;
   onCancel: (id: string) => void;
 }
 
@@ -19,6 +20,7 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
   onBack,
   onPause,
   onResume,
+  onRetry,
   onCancel,
 }) => {
   const [filter, setFilter] = useState<FilterKind>('all');
@@ -104,6 +106,7 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
               transfer={t}
               onPause={onPause}
               onResume={onResume}
+              onRetry={onRetry}
               onCancel={onCancel}
             />
           ))
