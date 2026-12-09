@@ -105,6 +105,7 @@ func pairedServices(t *testing.T) (sender, receiver *Service) {
 	t.Helper()
 	sender, receiver = newTestService(t), newTestService(t)
 	announce(sender, receiver)
+	announce(receiver, sender)
 	code, err := receiver.GeneratePairingCode()
 	if err != nil {
 		t.Fatal(err)
@@ -207,9 +208,6 @@ func TestReceiverPauseThenSenderResume(t *testing.T) {
 	eventually(t, "both sides to pause", func() bool {
 		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
 	})
-	if err := receiver.ResumeTransfer(id); err == nil {
-		t.Fatal("receiver must not be able to resume on its own")
-	}
 	if err := sender.ResumeTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -219,6 +217,54 @@ func TestReceiverPauseThenSenderResume(t *testing.T) {
 	})
 	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
 		t.Fatal("resumed file differs from source")
+	}
+}
+
+func TestReceiverCanResumeItsOwnPause(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, data := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	if err := receiver.PauseTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sides to pause", func() bool {
+		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
+	})
+	// No accept() here: the receiver asked for this resume, so there is no second prompt.
+	if err := receiver.ResumeTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "completion after receiver resume", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("resumed file differs from source")
+	}
+}
+
+func TestResumeRequestIsOnlyHonouredForPausedOwnTransfers(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	// Running (not paused) transfers are not resumable, from either side.
+	if tr, ok := receiver.transferQueue.Get(id); ok {
+		if err := receiver.requestSenderResume(tr); err == nil {
+			t.Fatal("resume of an active transfer was accepted")
+		}
+	}
+	// A resume flag that was never requested must not skip the prompt.
+	if receiver.consumeResumeRequest(id, sender.securityMgr.GetIdentity().DeviceID) {
+		t.Fatal("unrequested resume bypassed approval")
 	}
 }
 

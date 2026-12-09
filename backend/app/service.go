@@ -99,6 +99,7 @@ type Service struct {
 	activeRunIDs   map[string]uint64
 	runSequence    uint64
 	pausedIDs      map[string]bool
+	resumeRequests map[string]time.Time // receive-side resumes we asked the sender for
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
 	inboundRuns    map[string]*inboundRun
@@ -689,6 +690,10 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			s.emitEvent("peer:paired", res)
 			return
 
+		case protocol.MsgTransferResume:
+			s.handleResumeRequest(sess, frame)
+			return
+
 		case protocol.MsgFileOffer:
 			certFP, fpErr := sess.PeerCertFingerprint()
 			if fpErr != nil || !s.securityMgr.IsTrusted(certFP) {
@@ -761,7 +766,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			autoAccept := isTrustedSender && s.settingsStore.GetWithDefault("auto_accept_trusted", "0") == "1"
 
 			var accepted bool
-			if autoAccept {
+			if autoAccept || s.consumeResumeRequest(offer.TransferID, authenticatedID) {
 				accepted = true
 			} else {
 				req := &IncomingRequest{
@@ -1041,7 +1046,7 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	s.mu.Unlock()
 
 	if t, ok := s.transferQueue.Get(transferID); ok && t.Direction == "receive" {
-		return fmt.Errorf("resume this transfer from the sending computer")
+		return s.requestSenderResume(t)
 	}
 	if err := s.transferQueue.Resume(transferID); err != nil {
 		return err
@@ -1615,4 +1620,138 @@ func (s *Service) connectToPeer(ctx context.Context, addrs []net.IP, port int, i
 		}
 	}
 	return nil, nil, lastErr
+}
+
+const resumeRequestTTL = 2 * time.Minute
+
+// consumeResumeRequest reports whether this side asked the sender to resume
+// transferID, so the resulting offer needs no second approval. One use only.
+func (s *Service) consumeResumeRequest(transferID, senderID string) bool {
+	s.mu.Lock()
+	at, ok := s.resumeRequests[transferID]
+	delete(s.resumeRequests, transferID)
+	s.mu.Unlock()
+	if !ok || time.Since(at) > resumeRequestTTL {
+		return false
+	}
+	prev, err := s.transferStore.GetTransfer(transferID)
+	return err == nil && prev.Direction == "receive" && prev.SenderID == senderID &&
+		(prev.Status == string(transfer.StatePaused) || prev.Status == string(transfer.StateInterrupted))
+}
+
+// requestSenderResume asks the sending computer to resume a transfer this side
+// paused. The sender re-offers it and consumeResumeRequest lets it through.
+func (s *Service) requestSenderResume(t *transfer.Transfer) error {
+	if t.State != transfer.StatePaused && t.State != transfer.StateInterrupted {
+		return fmt.Errorf("transfer is %s, not paused", t.State)
+	}
+	peer, ok := s.discoveryEng.GetRegistry().Get(t.PeerID)
+	if !ok || len(peer.Addresses) == 0 {
+		return fmt.Errorf("%s is not currently available", t.PeerName)
+	}
+	adapter := s.networkMgr.GetSelectedAdapter()
+	if adapter == nil {
+		return network.ErrNoEthernetAdapter
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel()
+	sess, _, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	tlsCfg, err := s.securityMgr.GetTLSConfigForPeer(peer.DeviceID)
+	if err != nil {
+		return err
+	}
+	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
+		return fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sess.Conn().SetDeadline(deadline)
+	}
+	if err := s.exchangeHelloClient(sess); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.resumeRequests == nil {
+		s.resumeRequests = make(map[string]time.Time)
+	}
+	s.resumeRequests[t.ID] = time.Now()
+	s.mu.Unlock()
+	fail := func(err error) error {
+		s.mu.Lock()
+		delete(s.resumeRequests, t.ID)
+		s.mu.Unlock()
+		return err
+	}
+
+	req, err := protocol.NewJSONFrame(protocol.MsgTransferResume, t.ID, protocol.TransferStatusMessage{TransferID: t.ID})
+	if err != nil {
+		return fail(err)
+	}
+	if err := sess.Send(req); err != nil {
+		return fail(err)
+	}
+	resp, err := sess.Receive()
+	if err != nil {
+		return fail(fmt.Errorf("no answer from %s: %w", t.PeerName, err))
+	}
+	if resp.MsgType != protocol.MsgTransferResume {
+		var msg protocol.TransferStatusMessage
+		_ = json.Unmarshal(resp.Payload, &msg)
+		reason := msg.ErrorMessage
+		if reason == "" {
+			reason = "the sender declined to resume"
+		}
+		return fail(errors.New(reason))
+	}
+	return nil
+}
+
+// handleResumeRequest runs on the sending computer when the receiver asks to
+// resume a transfer it paused. Only the authenticated receiver of that
+// transfer may ask, and only while the transfer is paused here.
+func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.Frame) {
+	reply := func(msgType uint8, msg string) {
+		var f *protocol.Frame
+		if msgType == protocol.MsgTransferResume {
+			f, _ = protocol.NewJSONFrame(msgType, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{Status: "resuming"})
+		} else {
+			f, _ = protocol.NewJSONFrame(msgType, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{ErrorMessage: msg})
+		}
+		if f != nil {
+			_ = sess.Send(f)
+		}
+	}
+	certFP, err := sess.PeerCertFingerprint()
+	if err != nil || !s.securityMgr.IsTrusted(certFP) {
+		reply(protocol.MsgFileReject, "peer is not paired or trusted")
+		return
+	}
+	peers, err := s.securityMgr.GetTrustedPeers()
+	if err != nil {
+		return
+	}
+	authID := trustedDeviceIDForFingerprint(peers, certFP)
+	var msg protocol.TransferStatusMessage
+	if authID == "" || json.Unmarshal(frame.Payload, &msg) != nil || msg.TransferID == "" {
+		reply(protocol.MsgFileReject, "invalid resume request")
+		return
+	}
+	t, ok := s.transferQueue.Get(msg.TransferID)
+	if !ok || t.Direction != "send" || t.PeerID != authID {
+		reply(protocol.MsgFileReject, "no such transfer to resume")
+		return
+	}
+	if t.State != transfer.StatePaused {
+		reply(protocol.MsgFileReject, fmt.Sprintf("transfer is %s, not paused", t.State))
+		return
+	}
+	if err := s.ResumeTransfer(msg.TransferID); err != nil {
+		reply(protocol.MsgFileReject, err.Error())
+		return
+	}
+	reply(protocol.MsgTransferResume, "")
 }
