@@ -82,6 +82,9 @@ export const TransferRow: React.FC<TransferRowProps> = ({
             transfer.state === 'paused' ||
             transfer.state === 'queued' ||
             ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
+              transfer.direction === 'receive' &&
+              !!onResume) ||
+            ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
               transfer.direction === 'send' &&
               !!onRetry)) && (
             <div className="row-actions">
@@ -90,7 +93,10 @@ export const TransferRow: React.FC<TransferRowProps> = ({
                   <Pause size={14} aria-hidden="true" /> Pause
                 </button>
               )}
-              {transfer.state === 'paused' && onResume && (
+              {(transfer.state === 'paused' ||
+                ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
+                  transfer.direction === 'receive')) &&
+                onResume && (
                 <button type="button" className="mini-btn" onClick={() => onResume(transfer.id)}>
                   <Play size={14} aria-hidden="true" /> Resume
                 </button>

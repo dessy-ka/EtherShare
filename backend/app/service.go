@@ -1006,6 +1006,11 @@ func (s *Service) PauseTransfer(transferID string) error {
 	if s.stopInbound(transferID, transfer.ErrTransferPaused) {
 		return nil
 	}
+	if state, ok := s.transferQueue.State(transferID); !ok {
+		return fmt.Errorf("transfer %s not found", transferID)
+	} else if state != transfer.StateActive && state != transfer.StateQueued && state != transfer.StatePending {
+		return fmt.Errorf("transfer is %s and cannot be paused", state)
+	}
 	if err := s.transferQueue.Pause(transferID); err != nil {
 		return err
 	}
@@ -1046,7 +1051,21 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	s.mu.Unlock()
 
 	if t, ok := s.transferQueue.Get(transferID); ok && t.Direction == "receive" {
-		return s.requestSenderResume(t)
+		return s.requestSenderResume(t.ID, t.PeerID, t.PeerName, string(t.State))
+	} else if !ok {
+		// After an app restart the transfer exists only in the database.
+		if rec, err := s.transferStore.GetTransfer(transferID); err == nil && rec.Direction == "receive" {
+			name := rec.SenderID
+			if dev, err := s.deviceStore.GetDevice(rec.SenderID); err == nil && dev.DeviceName != "" {
+				name = dev.DeviceName
+			}
+			return s.requestSenderResume(rec.TransferID, rec.SenderID, name, rec.Status)
+		}
+	}
+	if state, ok := s.transferQueue.State(transferID); !ok {
+		return fmt.Errorf("transfer %s not found", transferID)
+	} else if state != transfer.StatePaused {
+		return fmt.Errorf("transfer is %s, not paused", state)
 	}
 	if err := s.transferQueue.Resume(transferID); err != nil {
 		return err
@@ -1073,7 +1092,7 @@ func (s *Service) RetryTransfer(transferID string) error {
 		if err != nil {
 			return err
 		}
-		if rec == nil || rec.Direction != "send" || (rec.Status != "failed" && rec.Status != "interrupted") {
+		if rec == nil || rec.Direction != "send" || (rec.Status != "failed" && rec.Status != "interrupted" && rec.Status != "paused") {
 			return fmt.Errorf("transfer %s is not an eligible outgoing retry", transferID)
 		}
 		peer, ok := s.discoveryEng.GetRegistry().Get(rec.ReceiverID)
@@ -1636,18 +1655,28 @@ func (s *Service) consumeResumeRequest(transferID, senderID string) bool {
 	}
 	prev, err := s.transferStore.GetTransfer(transferID)
 	return err == nil && prev.Direction == "receive" && prev.SenderID == senderID &&
-		(prev.Status == string(transfer.StatePaused) || prev.Status == string(transfer.StateInterrupted))
+		resumableReceiveStatus(prev.Status)
+}
+
+// resumableReceiveStatus: states in which a received transfer can be restarted
+// at the receiver's request (paused by a person, or cut short by a failure).
+func resumableReceiveStatus(state string) bool {
+	switch transfer.TransferState(state) {
+	case transfer.StatePaused, transfer.StateInterrupted, transfer.StateFailed:
+		return true
+	}
+	return false
 }
 
 // requestSenderResume asks the sending computer to resume a transfer this side
 // paused. The sender re-offers it and consumeResumeRequest lets it through.
-func (s *Service) requestSenderResume(t *transfer.Transfer) error {
-	if t.State != transfer.StatePaused && t.State != transfer.StateInterrupted {
-		return fmt.Errorf("transfer is %s, not paused", t.State)
+func (s *Service) requestSenderResume(id, peerID, peerName, state string) error {
+	if !resumableReceiveStatus(state) {
+		return fmt.Errorf("transfer is %s, not paused", state)
 	}
-	peer, ok := s.discoveryEng.GetRegistry().Get(t.PeerID)
+	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
 	if !ok || len(peer.Addresses) == 0 {
-		return fmt.Errorf("%s is not currently available", t.PeerName)
+		return fmt.Errorf("%s is not currently available", peerName)
 	}
 	adapter := s.networkMgr.GetSelectedAdapter()
 	if adapter == nil {
@@ -1678,16 +1707,16 @@ func (s *Service) requestSenderResume(t *transfer.Transfer) error {
 	if s.resumeRequests == nil {
 		s.resumeRequests = make(map[string]time.Time)
 	}
-	s.resumeRequests[t.ID] = time.Now()
+	s.resumeRequests[id] = time.Now()
 	s.mu.Unlock()
 	fail := func(err error) error {
 		s.mu.Lock()
-		delete(s.resumeRequests, t.ID)
+		delete(s.resumeRequests, id)
 		s.mu.Unlock()
 		return err
 	}
 
-	req, err := protocol.NewJSONFrame(protocol.MsgTransferResume, t.ID, protocol.TransferStatusMessage{TransferID: t.ID})
+	req, err := protocol.NewJSONFrame(protocol.MsgTransferResume, id, protocol.TransferStatusMessage{TransferID: id})
 	if err != nil {
 		return fail(err)
 	}
@@ -1696,7 +1725,7 @@ func (s *Service) requestSenderResume(t *transfer.Transfer) error {
 	}
 	resp, err := sess.Receive()
 	if err != nil {
-		return fail(fmt.Errorf("no answer from %s: %w", t.PeerName, err))
+		return fail(fmt.Errorf("no answer from %s: %w", peerName, err))
 	}
 	if resp.MsgType != protocol.MsgTransferResume {
 		var msg protocol.TransferStatusMessage
@@ -1740,17 +1769,33 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 		reply(protocol.MsgFileReject, "invalid resume request")
 		return
 	}
-	t, ok := s.transferQueue.Get(msg.TransferID)
-	if !ok || t.Direction != "send" || t.PeerID != authID {
-		reply(protocol.MsgFileReject, "no such transfer to resume")
-		return
+	var resumeErr error
+	if state, ok := s.transferQueue.State(msg.TransferID); ok {
+		t, _ := s.transferQueue.Get(msg.TransferID)
+		if t.Direction != "send" || t.PeerID != authID {
+			reply(protocol.MsgFileReject, "no such transfer to resume")
+			return
+		}
+		switch state {
+		case transfer.StatePaused:
+			resumeErr = s.ResumeTransfer(msg.TransferID)
+		case transfer.StateInterrupted, transfer.StateFailed:
+			resumeErr = s.RetryTransfer(msg.TransferID)
+		default:
+			reply(protocol.MsgFileReject, fmt.Sprintf("transfer is %s, not paused", state))
+			return
+		}
+	} else {
+		// This computer restarted since the transfer was paused: rebuild it from the database.
+		rec, err := s.transferStore.GetTransfer(msg.TransferID)
+		if err != nil || rec.Direction != "send" || rec.ReceiverID != authID {
+			reply(protocol.MsgFileReject, "no such transfer to resume")
+			return
+		}
+		resumeErr = s.RetryTransfer(msg.TransferID)
 	}
-	if t.State != transfer.StatePaused {
-		reply(protocol.MsgFileReject, fmt.Sprintf("transfer is %s, not paused", t.State))
-		return
-	}
-	if err := s.ResumeTransfer(msg.TransferID); err != nil {
-		reply(protocol.MsgFileReject, err.Error())
+	if resumeErr != nil {
+		reply(protocol.MsgFileReject, resumeErr.Error())
 		return
 	}
 	reply(protocol.MsgTransferResume, "")

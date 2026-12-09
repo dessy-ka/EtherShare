@@ -257,10 +257,8 @@ func TestResumeRequestIsOnlyHonouredForPausedOwnTransfers(t *testing.T) {
 	accept(t, receiver, id)
 	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
 	// Running (not paused) transfers are not resumable, from either side.
-	if tr, ok := receiver.transferQueue.Get(id); ok {
-		if err := receiver.requestSenderResume(tr); err == nil {
-			t.Fatal("resume of an active transfer was accepted")
-		}
+	if err := receiver.ResumeTransfer(id); err == nil {
+		t.Fatal("resume of an active transfer was accepted")
 	}
 	// A resume flag that was never requested must not skip the prompt.
 	if receiver.consumeResumeRequest(id, sender.securityMgr.GetIdentity().DeviceID) {
@@ -321,5 +319,183 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 	receiver.mu.RUnlock()
 	if prompted {
 		t.Fatal("receiver prompted the user for a cancelled transfer")
+	}
+}
+
+// pausedPair starts a transfer and pauses it from the receiver.
+func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte) {
+	t.Helper()
+	sender, receiver = pairedServices(t)
+	path, data := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	if err := receiver.PauseTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sides to pause", func() bool {
+		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
+	})
+	return sender, receiver, id, data
+}
+
+// restart simulates closing and reopening the app: memory is lost, the database stays.
+func restart(t *testing.T, s *Service) {
+	t.Helper()
+	s.transferQueue = transfer.NewQueue(2, nil)
+	s.mu.Lock()
+	s.outboundJobs = map[string]*outboundJob{}
+	s.pausedIDs = map[string]bool{}
+	s.pausedRunIDs = map[string]uint64{}
+	s.mu.Unlock()
+	if err := s.transferStore.InterruptOpenTransfers(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReceiverResumeAfterSenderRestart(t *testing.T) {
+	sender, receiver, id, data := pausedPair(t)
+	restart(t, sender)
+	if err := receiver.ResumeTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("file differs after sender restart")
+	}
+}
+
+func TestReceiverResumeAfterReceiverRestart(t *testing.T) {
+	sender, receiver, id, data := pausedPair(t)
+	restart(t, receiver)
+	if err := receiver.ResumeTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("file differs after receiver restart")
+	}
+}
+
+func TestPauseAndResumeIgnoredOnceTransferFinished(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	for _, s := range []*Service{sender, receiver} {
+		if err := s.PauseTransfer(id); err == nil {
+			t.Fatal("finished transfer accepted a pause")
+		}
+		if err := s.ResumeTransfer(id); err == nil {
+			t.Fatal("finished transfer accepted a resume")
+		}
+		if got := status(s, id); got != "completed" {
+			t.Fatalf("finished transfer status changed to %q", got)
+		}
+	}
+}
+
+func TestResumeRequestFromAnotherPeerIsRefused(t *testing.T) {
+	sender, receiver, id, _ := pausedPair(t)
+	other := newTestService(t)
+	announce(sender, other)
+	announce(other, sender)
+	code, err := other.GeneratePairingCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.InitiatePairing(other.securityMgr.GetIdentity().DeviceID, code["code"].(string)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "other to trust sender", func() bool {
+		return other.deviceStore.IsTrusted(sender.securityMgr.GetIdentity().DeviceID)
+	})
+	// A trusted third computer must not be able to restart someone else's transfer.
+	err = other.requestSenderResume(id, sender.securityMgr.GetIdentity().DeviceID, "sender", "paused")
+	if err == nil {
+		t.Fatal("third peer resumed a transfer that is not its own")
+	}
+	if got := status(sender, id); got != "paused" {
+		t.Fatalf("sender status = %q after refused request, want paused", got)
+	}
+	_ = receiver
+}
+
+func TestSenderPauseThenSenderResume(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, data := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	if err := sender.PauseTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "sender pause to settle", func() bool {
+		return status(sender, id) == "paused" && !streaming(receiver, id)
+	})
+	if err := sender.ResumeTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("file differs after sender pause/resume")
+	}
+}
+
+func TestRepeatedPauseResumeCyclesKeepFileIntact(t *testing.T) {
+	sender, receiver, id, data := pausedPair(t)
+	for cycle := 0; cycle < 3; cycle++ {
+		if err := receiver.ResumeTransfer(id); err != nil {
+			t.Fatalf("cycle %d resume: %v", cycle, err)
+		}
+		eventually(t, "streaming or done", func() bool {
+			return streaming(receiver, id) || status(receiver, id) == "completed"
+		})
+		if status(receiver, id) == "completed" {
+			break
+		}
+		if err := receiver.PauseTransfer(id); err != nil {
+			// The transfer may have finished between the check and the pause.
+			if status(receiver, id) == "completed" {
+				break
+			}
+			t.Fatalf("cycle %d pause: %v", cycle, err)
+		}
+		eventually(t, "pause to settle", func() bool {
+			return !streaming(receiver, id) && (status(receiver, id) == "paused" || status(receiver, id) == "completed")
+		})
+	}
+	if status(receiver, id) == "paused" {
+		if err := receiver.ResumeTransfer(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("file differs after repeated pause/resume")
+	}
+	if left, _ := os.ReadDir(filepath.Join(receiver.dataDir, "tmp")); len(left) != 0 {
+		t.Fatalf("%d temp files left behind", len(left))
 	}
 }
