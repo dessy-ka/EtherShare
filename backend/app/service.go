@@ -547,6 +547,10 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		if rejMsg.ErrorMessage != "" {
 			reason = rejMsg.ErrorMessage
 		}
+		if rejMsg.Status == string(transfer.StateCancelled) {
+			s.stoppedByReceiver(t.ID, runID, transfer.StateCancelled)
+			return
+		}
 		s.failTransfer(t.ID, reason)
 		return
 	}
@@ -729,6 +733,18 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				rej, _ := protocol.NewJSONFrame(protocol.MsgFileReject, offer.TransferID, protocol.TransferStatusMessage{
 					TransferID:   offer.TransferID,
 					ErrorMessage: err.Error(),
+				})
+				_ = sess.Send(rej)
+				return
+			}
+
+			// A transfer this side cancelled stays cancelled: refuse without prompting.
+			if prev, prevErr := s.transferStore.GetTransfer(offer.TransferID); prevErr == nil &&
+				prev.Direction == "receive" && prev.SenderID == authenticatedID && prev.Status == string(transfer.StateCancelled) {
+				rej, _ := protocol.NewJSONFrame(protocol.MsgFileReject, offer.TransferID, protocol.TransferStatusMessage{
+					TransferID:   offer.TransferID,
+					Status:       string(transfer.StateCancelled),
+					ErrorMessage: "Transfer was cancelled by the receiver",
 				})
 				_ = sess.Send(rej)
 				return

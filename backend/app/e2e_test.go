@@ -244,3 +244,36 @@ func TestReceiverCancelStopsBothSides(t *testing.T) {
 		t.Fatalf("%d temp files left behind", len(left))
 	}
 }
+
+func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	if err := receiver.PauseTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sides to pause", func() bool {
+		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
+	})
+	if err := receiver.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.ResumeTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "sender to learn of the cancel", func() bool { return status(sender, id) == "cancelled" })
+	if status(receiver, id) != "cancelled" {
+		t.Fatalf("receiver status = %s", status(receiver, id))
+	}
+	receiver.mu.RLock()
+	_, prompted := receiver.incomingReqs[id]
+	receiver.mu.RUnlock()
+	if prompted {
+		t.Fatal("receiver prompted the user for a cancelled transfer")
+	}
+}
