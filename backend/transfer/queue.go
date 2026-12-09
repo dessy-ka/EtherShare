@@ -68,6 +68,17 @@ func (q *Queue) Get(id string) (*Transfer, bool) {
 	return t, ok
 }
 
+// State returns a transfer's current state, read under the queue lock.
+func (q *Queue) State(id string) (TransferState, bool) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	t, ok := q.transfers[id]
+	if !ok {
+		return "", false
+	}
+	return t.State, true
+}
+
 // GetAll returns all transfers in insertion order (newest first).
 func (q *Queue) GetAll() []*Transfer {
 	q.mu.RLock()
@@ -128,6 +139,10 @@ func (q *Queue) UpdateProgress(p TransferProgress) {
 	defer q.mu.Unlock()
 	t, ok := q.transfers[p.TransferID]
 	if !ok {
+		return
+	}
+	// Progress already in flight must not revive a transfer that has been stopped.
+	if t.State == StatePaused || t.State == StateCancelled || t.State == StateFailed {
 		return
 	}
 	t.TransferredBytes = p.BytesTransferred

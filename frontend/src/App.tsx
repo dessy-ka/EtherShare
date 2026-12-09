@@ -163,6 +163,12 @@ export const App: React.FC = () => {
       bridge.on('transfer:error', () => {
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
       }),
+      bridge.on('transfer:paused', () => {
+        bridge.getActiveTransfers().then((list) => setTransfers(list || []));
+      }),
+      bridge.on('transfer:cancelled', () => {
+        bridge.getActiveTransfers().then((list) => setTransfers(list || []));
+      }),
       bridge.on('files:dropped', (raw) => {
         const dropped = raw as SelectedFileInfo[];
         if (dropped && dropped.length > 0) {

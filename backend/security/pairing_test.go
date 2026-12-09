@@ -40,13 +40,13 @@ func TestSPAKE2PlusPairingHandshake(t *testing.T) {
 			errCh <- err
 			return
 		}
-		res, err := bobPairing.AcceptPairing(c2, "peer-alice", initFrame)
+		res, err := bobPairing.AcceptPairing(c2, "peer-alice", initFrame, []byte("same-connection"))
 		bobRes = res
 		errCh <- err
 	}()
 
 	go func() {
-		res, err := alicePairing.InitiatePairing(c1, "peer-bob", bob.DeviceID, code)
+		res, err := alicePairing.InitiatePairing(c1, "peer-bob", bob.DeviceID, code, []byte("same-connection"))
 		aliceRes = res
 		errCh <- err
 	}()

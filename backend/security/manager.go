@@ -155,8 +155,8 @@ func (m *Manager) GeneratePairingCode(timeout time.Duration) (string, time.Time,
 }
 
 // InitiatePairing performs SPAKE2+ as the initiator and pins the peer on success.
-func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code string) (*PairingResult, error) {
-	res, err := m.pairing.InitiatePairing(rw, remoteKey, peerID, code)
+func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code string, channelBinding []byte) (*PairingResult, error) {
+	res, err := m.pairing.InitiatePairing(rw, remoteKey, peerID, code, channelBinding)
 	if err != nil {
 		return nil, err
 	}
@@ -170,8 +170,8 @@ func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code stri
 }
 
 // AcceptPairing performs SPAKE2+ as the responder and pins the peer on success.
-func (m *Manager) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame) (*PairingResult, error) {
-	res, err := m.pairing.AcceptPairing(rw, remoteKey, initialFrame)
+func (m *Manager) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame, channelBinding []byte) (*PairingResult, error) {
+	res, err := m.pairing.AcceptPairing(rw, remoteKey, initialFrame, channelBinding)
 	if err != nil {
 		return nil, err
 	}

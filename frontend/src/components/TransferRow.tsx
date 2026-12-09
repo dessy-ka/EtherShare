@@ -90,7 +90,10 @@ export const TransferRow: React.FC<TransferRowProps> = ({
                   <Pause size={14} aria-hidden="true" /> Pause
                 </button>
               )}
-              {transfer.state === 'paused' && onResume && (
+              {transfer.state === 'paused' && transfer.direction === 'receive' && (
+                <span className="metrics">Resume from {transfer.peer_name}</span>
+              )}
+              {transfer.state === 'paused' && transfer.direction === 'send' && onResume && (
                 <button type="button" className="mini-btn" onClick={() => onResume(transfer.id)}>
                   <Play size={14} aria-hidden="true" /> Resume
                 </button>

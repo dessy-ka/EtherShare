@@ -101,8 +101,24 @@ type Service struct {
 	pausedIDs      map[string]bool
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
+	inboundRuns    map[string]*inboundRun
 	recentErrors   []string
 }
+
+// inboundRun is an incoming transfer that is currently streaming.
+type inboundRun struct {
+	session *connection.Session
+	stop    error // set when this side asks the sender to pause or cancel; guarded by Service.mu
+}
+
+const (
+	handshakeTimeout = 30 * time.Second // silence allowed before an offer or during pairing
+	approvalTimeout  = 30 * time.Minute // how long an incoming offer waits for the user
+	transferIdle     = 2 * time.Minute  // silence allowed while receiving; no limit on total time
+)
+
+// stopGrace is how long the sender has to act on a pause or cancel before the receiver hangs up.
+const stopGrace = 5 * time.Second
 
 type outboundJob struct {
 	transfer *transfer.Transfer
@@ -207,6 +223,7 @@ func NewService(logger *slog.Logger, sender DesktopNotificationSender) (*Service
 		pausedIDs:      make(map[string]bool),
 		pausedRunIDs:   make(map[string]uint64),
 		outboundJobs:   make(map[string]*outboundJob),
+		inboundRuns:    make(map[string]*inboundRun),
 	}
 
 	return svc, nil
@@ -550,39 +567,65 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateActive), 0)
 
 	progressCh := make(chan transfer.TransferProgress, 32)
+	progressDone := make(chan struct{})
 	go func() {
+		defer close(progressDone)
 		for p := range progressCh {
-			s.transferQueue.UpdateProgress(p)
-			s.emitEvent("transfer:progress", p)
+			s.forwardProgress(p)
 		}
 	}()
 
+	// The receiver can pause or cancel at any time, so read while sending.
+	replyCh := make(chan receiverReply, 1)
+	go func() {
+		reply := readReceiverReply(sess)
+		switch {
+		case reply.frame == nil:
+		case reply.frame.MsgType == protocol.MsgTransferPause:
+			s.stoppedByReceiver(t.ID, runID, transfer.StatePaused)
+			cancel()
+		case reply.frame.MsgType == protocol.MsgTransferCancel:
+			s.stoppedByReceiver(t.ID, runID, transfer.StateCancelled)
+			cancel()
+		}
+		replyCh <- reply
+	}()
+
 	sender := transfer.NewSender(s.settingsStore.GetChunkSize(), s.logger)
-	err = sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
+	sendErr := sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
 	close(progressCh)
+	<-progressDone
 
-	if err != nil {
-		s.handleOutboundInterruption(t.ID, runID, err)
-		return
+	var reply receiverReply
+	if sendErr == nil {
+		reply = <-replyCh
+	} else {
+		// A failed write may be the receiver hanging up; give its explanation a moment to arrive.
+		select {
+		case reply = <-replyCh:
+		case <-time.After(time.Second):
+		}
 	}
 
-	// Wait for receiver's verification ACK (MsgTransferComplete or MsgTransferError)
-	ack, err := sess.Receive()
-	if err != nil {
-		s.handleOutboundInterruption(t.ID, runID, fmt.Errorf("missing receiver verification ack: %w", err))
-		return
-	}
-	if ack.MsgType == protocol.MsgTransferError {
+	switch {
+	case reply.frame != nil && reply.frame.MsgType == protocol.MsgTransferError:
 		var errMsg protocol.TransferStatusMessage
-		_ = json.Unmarshal(ack.Payload, &errMsg)
+		_ = json.Unmarshal(reply.frame.Payload, &errMsg)
 		msg := errMsg.ErrorMessage
 		if msg == "" {
 			msg = "receiver verification failed"
 		}
 		s.failTransfer(t.ID, msg)
 		return
-	}
-	if ack.MsgType != protocol.MsgTransferComplete {
+	case reply.frame != nil && (reply.frame.MsgType == protocol.MsgTransferPause || reply.frame.MsgType == protocol.MsgTransferCancel):
+		return // already recorded by the reader
+	case sendErr != nil:
+		s.handleOutboundInterruption(t.ID, runID, sendErr)
+		return
+	case reply.err != nil:
+		s.handleOutboundInterruption(t.ID, runID, fmt.Errorf("missing receiver verification ack: %w", reply.err))
+		return
+	case reply.frame.MsgType != protocol.MsgTransferComplete:
 		s.failTransfer(t.ID, "unexpected completion response from receiver")
 		return
 	}
@@ -601,7 +644,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 
 func (s *Service) handleInboundSession(sess *connection.Session) {
 	defer sess.Close()
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, handshakeTimeout)
 	defer cancel()
 
 	tlsCfg, err := s.securityMgr.GetTLSConfig(false)
@@ -614,6 +657,9 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 	}
 
 	for {
+		if err := sess.Conn().SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+			return
+		}
 		frame, err := sess.Receive()
 		if err != nil {
 			return
@@ -634,7 +680,12 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.logger.Warn("pairing rejected: missing TLS peer certificate", "remote", remoteHost, "error", fpErr)
 				return
 			}
-			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame)
+			binding, err := sess.ChannelBinding()
+			if err != nil {
+				s.logger.Warn("pairing rejected: no TLS channel binding", "remote", remoteHost, "error", err)
+				return
+			}
+			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame, binding)
 			if err != nil {
 				s.logger.Warn("pairing failed", "remote", remoteHost, "error", err)
 				return
@@ -733,7 +784,9 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 
 				select {
 				case accepted = <-req.decisionCh:
-				case <-ctx.Done():
+				case <-time.After(approvalTimeout):
+					accepted = false
+				case <-s.ctx.Done():
 					accepted = false
 				}
 
@@ -817,6 +870,24 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				_ = sess.Send(rej)
 				return
 			}
+			// Register before accepting so Pause and Cancel work from the first byte.
+			run := &inboundRun{session: sess}
+			s.mu.Lock()
+			s.inboundRuns[t.ID] = run
+			s.mu.Unlock()
+			defer func() {
+				s.mu.Lock()
+				if s.inboundRuns[t.ID] == run {
+					delete(s.inboundRuns, t.ID)
+				}
+				s.mu.Unlock()
+			}()
+			rc.LocalStop = func() error {
+				s.mu.RLock()
+				defer s.mu.RUnlock()
+				return run.stop
+			}
+
 			acc, _ := protocol.NewJSONFrame(protocol.MsgFileAccept, offer.TransferID, protocol.FileAcceptMessage{TransferID: offer.TransferID, ResumeOffsets: resumeOffsets})
 			if err := sess.Send(acc); err != nil {
 				_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateInterrupted), t.TransferredBytes)
@@ -830,7 +901,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			go func() {
 				defer close(progressDone)
 				for p := range progressCh {
-					s.transferQueue.UpdateProgress(p)
+					s.forwardProgress(p)
 					if p.State == transfer.StateCompleted && p.SavedPath != "" {
 						if err := s.transferStore.MarkTransferFileCompleted(p.TransferID, p.FileID, p.SavedPath); err != nil {
 							select {
@@ -839,11 +910,10 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 							}
 						}
 					}
-					s.emitEvent("transfer:progress", p)
 				}
 			}()
 
-			res, err := rc.ReceiveWithCompleted(ctx, sess.Conn(), &offer, resumeOffsets, completedPaths, progressCh)
+			res, err := rc.ReceiveWithCompleted(s.ctx, connection.IdleTimeoutReader(sess.Conn(), transferIdle), &offer, resumeOffsets, completedPaths, progressCh)
 			close(progressCh)
 			<-progressDone
 			select {
@@ -855,6 +925,14 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			}
 
 			if err != nil {
+				if errors.Is(err, transfer.ErrTransferCancelled) {
+					_ = s.transferQueue.UpdateState(t.ID, transfer.StateCancelled, "")
+					if storeErr := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateCancelled), 0); storeErr != nil {
+						s.recordError("persist cancelled transfer: " + storeErr.Error())
+					}
+					s.emitEvent("transfer:cancelled", t)
+					return
+				}
 				if errors.Is(err, transfer.ErrTransferPaused) {
 					_ = s.transferQueue.UpdateState(t.ID, transfer.StatePaused, "")
 					if storeErr := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StatePaused), t.TransferredBytes); storeErr != nil {
@@ -918,6 +996,9 @@ func (s *Service) GetIncomingRequests() []*IncomingRequest {
 }
 
 func (s *Service) PauseTransfer(transferID string) error {
+	if s.stopInbound(transferID, transfer.ErrTransferPaused) {
+		return nil
+	}
 	if err := s.transferQueue.Pause(transferID); err != nil {
 		return err
 	}
@@ -957,6 +1038,9 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	job, hasJob := s.outboundJobs[transferID]
 	s.mu.Unlock()
 
+	if t, ok := s.transferQueue.Get(transferID); ok && t.Direction == "receive" {
+		return fmt.Errorf("resume this transfer from the sending computer")
+	}
 	if err := s.transferQueue.Resume(transferID); err != nil {
 		return err
 	}
@@ -1042,6 +1126,9 @@ func (s *Service) RetryTransfer(transferID string) error {
 }
 
 func (s *Service) CancelTransfer(transferID string) error {
+	if s.stopInbound(transferID, transfer.ErrTransferCancelled) {
+		return nil
+	}
 	if err := s.transferQueue.Cancel(transferID); err != nil {
 		return err
 	}
@@ -1177,7 +1264,14 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 		return nil, fmt.Errorf("peer presented no valid TLS certificate: %w", fpErr)
 	}
 
-	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code)
+	binding, err := sess.ChannelBinding()
+	if err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sess.Conn().SetDeadline(deadline)
+	}
+	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code, binding)
 	if err != nil {
 		return nil, err
 	}
@@ -1252,6 +1346,91 @@ func (s *Service) OpenReceiveFolder() error {
 		return exec.Command("explorer", dir).Start()
 	}
 	return nil
+}
+
+type receiverReply struct {
+	frame *protocol.Frame
+	err   error
+}
+
+// readReceiverReply returns the first frame from the receiver that affects the transfer.
+func readReceiverReply(sess *connection.Session) receiverReply {
+	for {
+		frame, err := sess.Receive()
+		if err != nil {
+			return receiverReply{err: err}
+		}
+		if frame.MsgType == protocol.MsgPing || frame.MsgType == protocol.MsgPong {
+			continue
+		}
+		return receiverReply{frame: frame}
+	}
+}
+
+// stoppedByReceiver records a pause or cancel requested by the other computer.
+func (s *Service) stoppedByReceiver(transferID string, runID uint64, state transfer.TransferState) {
+	s.mu.Lock()
+	if s.activeRunIDs[transferID] != runID {
+		s.mu.Unlock()
+		return
+	}
+	if state == transfer.StatePaused {
+		s.pausedIDs[transferID] = true
+		s.pausedRunIDs[transferID] = runID
+	} else {
+		delete(s.outboundJobs, transferID)
+	}
+	s.mu.Unlock()
+	_ = s.transferQueue.UpdateState(transferID, state, "")
+	if err := s.transferStore.UpdateTransferStatus(transferID, string(state), 0); err != nil {
+		s.recordError("persist transfer state: " + err.Error())
+	}
+	s.emitEvent("transfer:"+string(state), map[string]string{"transfer_id": transferID})
+}
+
+// stopInbound asks the sender of a streaming incoming transfer to pause or cancel.
+// It reports false if transferID is not such a transfer.
+func (s *Service) stopInbound(transferID string, reason error) bool {
+	s.mu.Lock()
+	run := s.inboundRuns[transferID]
+	if run != nil {
+		run.stop = reason
+	}
+	s.mu.Unlock()
+	if run == nil {
+		return false
+	}
+
+	msgType, state := protocol.MsgTransferPause, transfer.StatePaused
+	if errors.Is(reason, transfer.ErrTransferCancelled) {
+		msgType, state = protocol.MsgTransferCancel, transfer.StateCancelled
+	}
+	_ = s.transferQueue.UpdateState(transferID, state, "")
+	if err := s.transferStore.UpdateTransferStatus(transferID, string(state), 0); err != nil {
+		s.recordError("persist transfer state: " + err.Error())
+	}
+
+	// Sent in the background: a stalled sender must not block the UI call.
+	go func() {
+		frame, err := protocol.NewJSONFrame(msgType, transferID, protocol.TransferStatusMessage{TransferID: transferID, Status: string(state)})
+		if err != nil || run.session.Send(frame) != nil {
+			_ = run.session.Close()
+		}
+	}()
+	time.AfterFunc(stopGrace, func() { _ = run.session.Close() })
+	return true
+}
+
+// forwardProgress updates the queue and the UI without letting late progress undo a stop.
+func (s *Service) forwardProgress(p transfer.TransferProgress) {
+	s.transferQueue.UpdateProgress(p)
+	if state, ok := s.transferQueue.State(p.TransferID); ok {
+		switch state {
+		case transfer.StatePaused, transfer.StateCancelled, transfer.StateFailed:
+			return
+		}
+	}
+	s.emitEvent("transfer:progress", p)
 }
 
 func (s *Service) failTransfer(id, msg string) {
