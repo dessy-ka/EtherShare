@@ -483,16 +483,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		return
 	}
 
-	// Prefer IPv6 link-local, fallback to IPv4
-	targetIP := peer.Addresses[0]
-	for _, a := range peer.Addresses {
-		if network.IsIPv6LinkLocal(a) {
-			targetIP = a
-			break
-		}
-	}
-
-	sess, err := s.connMgr.Connect(txCtx, targetIP, peer.Port, adapter.IPv6IfIndex)
+	sess, _, err := s.connectToPeer(txCtx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
 	if err != nil {
 		s.handleOutboundInterruption(t.ID, runID, err)
 		return
@@ -689,14 +680,9 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.logger.Warn("pairing rejected: no TLS channel binding", "remote", remoteHost, "error", err)
 				return
 			}
-			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame, binding)
+			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame, binding, certFP)
 			if err != nil {
 				s.logger.Warn("pairing failed", "remote", remoteHost, "error", err)
-				return
-			}
-			if res.PeerFingerprint != certFP {
-				s.logger.Warn("pairing rejected: fingerprint mismatch with TLS certificate", "remote", remoteHost)
-				_ = s.securityMgr.RevokeTrust(res.PeerID)
 				return
 			}
 			_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
@@ -1250,18 +1236,10 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 		return nil, network.ErrNoEthernetAdapter
 	}
 
-	targetIP := peer.Addresses[0]
-	for _, a := range peer.Addresses {
-		if network.IsIPv6LinkLocal(a) {
-			targetIP = a
-			break
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
 
-	sess, err := s.connMgr.Connect(ctx, targetIP, peer.Port, adapter.IPv6IfIndex)
+	sess, targetIP, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -1287,13 +1265,9 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = sess.Conn().SetDeadline(deadline)
 	}
-	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code, binding)
+	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code, binding, certFP)
 	if err != nil {
 		return nil, err
-	}
-	if res.PeerFingerprint != certFP {
-		_ = s.securityMgr.RevokeTrust(res.PeerID)
-		return nil, fmt.Errorf("peer identity mismatch with TLS certificate")
 	}
 	_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
 	return res, nil
@@ -1600,4 +1574,45 @@ func trustedDeviceIDForFingerprint(peers []security.TrustedPeer, fingerprint str
 		}
 	}
 	return ""
+}
+
+// orderedAddresses puts IPv6 link-local addresses first (they are scoped to the
+// cable and never stale across networks) and keeps registry order otherwise.
+func orderedAddresses(addrs []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if network.IsIPv6LinkLocal(a) {
+			out = append(out, a)
+		}
+	}
+	for _, a := range addrs {
+		if !network.IsIPv6LinkLocal(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// connectToPeer tries each known address in turn so one stale address does not
+// make the peer unreachable. It returns the session and the address that worked.
+func (s *Service) connectToPeer(ctx context.Context, addrs []net.IP, port int, ifIndex uint32) (*connection.Session, net.IP, error) {
+	var lastErr error = fmt.Errorf("peer has no known address")
+	cands := orderedAddresses(addrs)
+	for i, ip := range cands {
+		attempt := ctx
+		cancel := func() {}
+		if i < len(cands)-1 {
+			attempt, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		sess, err := s.connMgr.Connect(attempt, ip, port, ifIndex)
+		cancel()
+		if err == nil {
+			return sess, ip, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, nil, lastErr
 }

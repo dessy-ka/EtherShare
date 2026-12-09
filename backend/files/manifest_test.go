@@ -118,3 +118,29 @@ func makeDuplicateNamedFiles(t *testing.T, leftData, rightData []byte) (string, 
 	}
 	return first, second
 }
+
+func TestValidateManifestRejectsOverflowAndBadHash(t *testing.T) {
+	good := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	mk := func(sizes ...int64) *protocol.FileOfferMessage {
+		o := &protocol.FileOfferMessage{TransferID: "t", SenderID: "s", ProtocolVersion: 1}
+		for i, sz := range sizes {
+			o.Files = append(o.Files, protocol.ManifestEntry{FileID: uint32(i + 1), RelativePath: string(rune('a'+i)) + ".bin", SizeBytes: sz, SHA256: good, Type: "file"})
+		}
+		return o
+	}
+	// Four files of 2^62 wrap int64 to 0, matching TotalSize 0.
+	if err := ValidateManifest(mk(1<<62, 1<<62, 1<<62, 1<<62)); err == nil {
+		t.Fatal("overflowing sizes accepted")
+	}
+	o := mk(5)
+	o.TotalSize = 5
+	if err := ValidateManifest(o); err != nil {
+		t.Fatalf("valid manifest rejected: %v", err)
+	}
+	for _, h := range []string{"", "zz", good[:63], good[:63] + "g"} {
+		o.Files[0].SHA256 = h
+		if err := ValidateManifest(o); err == nil {
+			t.Fatalf("hash %q accepted", h)
+		}
+	}
+}

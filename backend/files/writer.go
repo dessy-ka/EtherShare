@@ -156,16 +156,56 @@ func (t *TempFile) Finalize(overwritePolicy string) (string, error) {
 		case "rename":
 			target = uniquePath(target)
 		case "overwrite":
-			_ = os.Remove(target)
+			// Replaced atomically by the rename below; removing first would lose
+			// the existing file if the publish then fails.
 		default:
 			target = uniquePath(target)
 		}
 	}
 
 	if err := os.Rename(t.tempPath, target); err != nil {
-		return "", fmt.Errorf("publish final file: %w", err)
+		// The temp dir (app data) and the destination can live on different
+		// volumes, where rename fails; fall back to copy-then-replace.
+		if cerr := copyAcrossVolumes(t.tempPath, target); cerr != nil {
+			return "", fmt.Errorf("publish final file: %w (copy fallback: %v)", err, cerr)
+		}
+		_ = os.Remove(t.tempPath)
 	}
 	return target, nil
+}
+
+// copyAcrossVolumes copies src next to dst under a temporary name, syncs it and
+// renames it into place so dst is never observed half-written.
+func copyAcrossVolumes(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	part := dst + TempFileSuffix
+	out, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(part)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(part)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	if err := os.Rename(part, dst); err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	return nil
 }
 
 // Preserve flushes and closes a partial file while leaving it available for resume.

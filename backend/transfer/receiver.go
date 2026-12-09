@@ -152,7 +152,7 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 			return fmt.Errorf("incomplete file: got %d of %d bytes", rf.written, rf.entry.SizeBytes)
 		}
 		actualHash := hex.EncodeToString(rf.hasher.Sum(nil))
-		if rf.entry.SHA256 != "" && actualHash != rf.entry.SHA256 {
+		if actualHash != rf.entry.SHA256 {
 			_ = rf.tempFile.Abort()
 			rf.tempFile = nil
 			return fmt.Errorf("SHA-256 checksum mismatch")

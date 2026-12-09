@@ -93,7 +93,7 @@ func TestPairingFailsThroughRelay(t *testing.T) {
 		if err == nil {
 			var binding []byte
 			if binding, err = bobConn.ChannelBinding(); err == nil {
-				_, err = bob.AcceptPairing(bobConn.Conn(), "mallory", frame, binding)
+				_, err = bob.AcceptPairing(bobConn.Conn(), "mallory", frame, binding, "")
 			}
 		}
 		bobErr <- err
@@ -103,7 +103,7 @@ func TestPairingFailsThroughRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := alice.InitiatePairing(aliceConn.Conn(), "bob", bob.GetIdentity().DeviceID, code, binding); err == nil {
+	if _, err := alice.InitiatePairing(aliceConn.Conn(), "bob", bob.GetIdentity().DeviceID, code, binding, ""); err == nil {
 		t.Fatal("initiator paired through a relay")
 	}
 	_ = aliceConn.Close()
@@ -132,13 +132,13 @@ func TestWrongGuessesInvalidateCode(t *testing.T) {
 			frame, err := protocol.ReadFrame(s.Conn())
 			if err == nil {
 				binding, _ := s.ChannelBinding()
-				_, err = bob.AcceptPairing(s.Conn(), from, frame, binding)
+				_, err = bob.AcceptPairing(s.Conn(), from, frame, binding, "")
 			}
 			_ = s.Close()
 			done <- err
 		}()
 		binding, _ := c.ChannelBinding()
-		_, err := alice.InitiatePairing(c.Conn(), "bob", bob.GetIdentity().DeviceID, guess, binding)
+		_, err := alice.InitiatePairing(c.Conn(), "bob", bob.GetIdentity().DeviceID, guess, binding, "")
 		_ = c.Close()
 		<-done
 		return err
@@ -151,5 +151,33 @@ func TestWrongGuessesInvalidateCode(t *testing.T) {
 	}
 	if try(code, "d") == nil {
 		t.Fatal("code still usable after the guess limit")
+	}
+}
+
+func TestPairingNotPinnedOnFingerprintMismatch(t *testing.T) {
+	alice, bob := manager(t), manager(t)
+	code, _, err := bob.GeneratePairingCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceConn, bobConn := tlsPair(t, alice, bob)
+	bobErr := make(chan error, 1)
+	go func() {
+		frame, err := protocol.ReadFrame(bobConn.Conn())
+		if err == nil {
+			var binding []byte
+			if binding, err = bobConn.ChannelBinding(); err == nil {
+				_, err = bob.AcceptPairing(bobConn.Conn(), "alice", frame, binding, "not-alices-cert")
+			}
+		}
+		bobErr <- err
+	}()
+	binding, _ := aliceConn.ChannelBinding()
+	_, _ = alice.InitiatePairing(aliceConn.Conn(), "bob", bob.GetIdentity().DeviceID, code, binding, "")
+	if err := <-bobErr; err != security.ErrPairingIdentityMismatch {
+		t.Fatalf("got %v, want ErrPairingIdentityMismatch", err)
+	}
+	if peers, _ := bob.GetTrustedPeers(); len(peers) != 0 {
+		t.Fatalf("peer pinned despite mismatch: %v", peers)
 	}
 }

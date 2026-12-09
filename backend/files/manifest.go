@@ -1,6 +1,8 @@
 package files
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -242,6 +244,15 @@ func ValidateManifest(offer *protocol.FileOfferMessage) error {
 		seen[key] = struct{}{}
 		if f.SizeBytes < 0 {
 			return fmt.Errorf("%w: negative size for %q", ErrInvalidPath, f.RelativePath)
+		}
+		if len(f.SHA256) != sha256.Size*2 {
+			return fmt.Errorf("%w: missing or malformed sha256 for %q", ErrInvalidPath, f.RelativePath)
+		}
+		if _, err := hex.DecodeString(f.SHA256); err != nil {
+			return fmt.Errorf("%w: malformed sha256 for %q", ErrInvalidPath, f.RelativePath)
+		}
+		if f.SizeBytes > MaxManifestTotalBytes-sum {
+			return fmt.Errorf("%w: total size exceeds maximum %d", ErrInvalidPath, int64(MaxManifestTotalBytes))
 		}
 		sum += f.SizeBytes
 	}
