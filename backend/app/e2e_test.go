@@ -499,3 +499,35 @@ func TestRepeatedPauseResumeCyclesKeepFileIntact(t *testing.T) {
 		t.Fatalf("%d temp files left behind", len(left))
 	}
 }
+
+func TestSenderCancelStopsBothSidesAndRemovesPartials(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	if err := sender.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sides to cancel", func() bool {
+		return !streaming(receiver, id) && status(sender, id) == "cancelled" && status(receiver, id) == "cancelled"
+	})
+	if _, err := os.Stat(filepath.Join(receiver.settingsStore.GetReceiveDirectory(), "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("cancelled file was published (err=%v)", err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(receiver.dataDir, "tmp")); len(left) != 0 {
+		t.Fatalf("%d partial files left behind", len(left))
+	}
+	// A cancelled transfer cannot be paused or resumed back to life.
+	for _, s := range []*Service{sender, receiver} {
+		if s.PauseTransfer(id) == nil || s.ResumeTransfer(id) == nil {
+			t.Fatal("cancelled transfer accepted pause/resume")
+		}
+		if got := status(s, id); got != "cancelled" {
+			t.Fatalf("status changed to %q", got)
+		}
+	}
+}
