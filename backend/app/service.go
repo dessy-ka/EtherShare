@@ -1051,7 +1051,8 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	s.mu.Unlock()
 
 	if t, ok := s.transferQueue.Get(transferID); ok && t.Direction == "receive" {
-		return s.requestSenderResume(t.ID, t.PeerID, t.PeerName, string(t.State))
+		state, _ := s.transferQueue.State(transferID) // locked read; t is updated concurrently
+		return s.requestSenderResume(t.ID, t.PeerID, t.PeerName, string(state))
 	} else if !ok {
 		// After an app restart the transfer exists only in the database.
 		if rec, err := s.transferStore.GetTransfer(transferID); err == nil && rec.Direction == "receive" {
