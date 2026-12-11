@@ -789,17 +789,41 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.emitEvent("transfer:requested", req)
 				s.notifyDesktop("Incoming transfer", fmt.Sprintf("%s wants to send %d file(s).", req.SenderName, req.FileCount))
 
+				// The sender sends nothing while it waits for our answer, so any read result
+				// means it hung up (cancelled, closed the app, lost the cable).
+				gone := make(chan struct{})
+				watcherDone := make(chan struct{})
+				_ = sess.Conn().SetReadDeadline(time.Time{})
+				go func() {
+					defer close(watcherDone)
+					var b [1]byte
+					if _, rerr := sess.Conn().Read(b[:]); rerr == nil || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+						close(gone)
+					}
+				}()
+
+				senderGone := false
 				select {
 				case accepted = <-req.decisionCh:
+				case <-gone:
+					senderGone = true
 				case <-time.After(approvalTimeout):
 					accepted = false
 				case <-s.ctx.Done():
 					accepted = false
 				}
+				// Stop the watcher before the connection is used again.
+				_ = sess.Conn().SetReadDeadline(time.Now())
+				<-watcherDone
+				_ = sess.Conn().SetReadDeadline(time.Time{})
 
 				s.mu.Lock()
 				delete(s.incomingReqs, offer.TransferID)
 				s.mu.Unlock()
+				if senderGone {
+					s.emitEvent("transfer:request_withdrawn", map[string]string{"transfer_id": offer.TransferID})
+					return
+				}
 			}
 
 			if !accepted {
@@ -977,7 +1001,10 @@ func (s *Service) AcceptTransfer(transferID string) error {
 	if !ok {
 		return fmt.Errorf("incoming transfer request %s not found", transferID)
 	}
-	req.decisionCh <- true
+	select {
+	case req.decisionCh <- true:
+	default: // already answered
+	}
 	return nil
 }
 
@@ -988,7 +1015,10 @@ func (s *Service) RejectTransfer(transferID string) error {
 	if !ok {
 		return fmt.Errorf("incoming transfer request %s not found", transferID)
 	}
-	req.decisionCh <- false
+	select {
+	case req.decisionCh <- false:
+	default: // already answered
+	}
 	return nil
 }
 

@@ -561,3 +561,53 @@ func TestTransferListIsSafeToReadWhileStreaming(t *testing.T) {
 		t.Fatal("transfer did not complete")
 	}
 }
+
+func TestRequestDisappearsWhenSenderCancelsBeforeApproval(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "request to appear", func() bool { return len(receiver.GetIncomingRequests()) == 1 })
+	if err := sender.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "request to be withdrawn", func() bool { return len(receiver.GetIncomingRequests()) == 0 })
+	// Answering a request that is already gone is an error, not a hang.
+	done := make(chan error, 1)
+	go func() { done <- receiver.AcceptTransfer(id) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("accepting a withdrawn request succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcceptTransfer hung")
+	}
+}
+
+func TestRepeatedAcceptClicksNeverBlock(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "request to appear", func() bool { return len(receiver.GetIncomingRequests()) == 1 })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 5; i++ {
+			_ = receiver.AcceptTransfer(id)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("repeated Accept calls blocked")
+	}
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+}

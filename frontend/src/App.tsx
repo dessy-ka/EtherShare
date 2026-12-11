@@ -145,6 +145,9 @@ export const App: React.FC = () => {
       bridge.on('transfer:requested', () =>
         bridge.getIncomingRequests().then((r) => setIncomingReqs(r || []))
       ),
+      bridge.on('transfer:request_withdrawn', () =>
+        bridge.getIncomingRequests().then((r) => setIncomingReqs(r || []))
+      ),
       bridge.on('transfer:started', () =>
         bridge.getActiveTransfers().then((list) => setTransfers(list || []))
       ),
