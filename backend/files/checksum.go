@@ -1,6 +1,7 @@
 package files
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -37,4 +38,33 @@ func VerifyChecksum(path string, expected string) (bool, error) {
 		return false, err
 	}
 	return actual == expected, nil
+}
+
+// ctxReader aborts reads once ctx is cancelled and reports how much was read.
+type ctxReader struct {
+	ctx    context.Context
+	r      io.Reader
+	onRead func(n int)
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	if n > 0 && c.onRead != nil {
+		c.onRead(n)
+	}
+	return n, err
+}
+
+// ComputeSHA256Ctx hashes a file like ComputeSHA256 but stops promptly when ctx is
+// cancelled and reports bytes read through onRead.
+func ComputeSHA256Ctx(ctx context.Context, path string, onRead func(n int)) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return ComputeSHA256Reader(&ctxReader{ctx: ctx, r: f, onRead: onRead})
 }

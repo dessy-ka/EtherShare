@@ -1,6 +1,8 @@
 package files
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -142,5 +144,28 @@ func TestValidateManifestRejectsOverflowAndBadHash(t *testing.T) {
 		if err := ValidateManifest(o); err == nil {
 			t.Fatalf("hash %q accepted", h)
 		}
+	}
+}
+
+func TestPlanManifestDoesNotReadContentsAndHashingCanBeCancelled(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(p, bytes.Repeat([]byte("z"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := PlanManifest("s", "S", []string{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Files[0].SHA256 != "" || m.TotalSize != 1<<20 {
+		t.Fatalf("plan hashed or mis-sized: %+v", m.Files[0])
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m.ComputeHashes(ctx, nil); err == nil {
+		t.Fatal("hashing ignored a cancelled context")
+	}
+	if err := m.ComputeHashes(context.Background(), nil); err != nil || len(m.Files[0].SHA256) != 64 {
+		t.Fatalf("hashing failed: %v", err)
 	}
 }

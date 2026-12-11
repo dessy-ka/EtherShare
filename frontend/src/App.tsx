@@ -145,6 +145,9 @@ export const App: React.FC = () => {
       bridge.on('transfer:requested', () =>
         bridge.getIncomingRequests().then((r) => setIncomingReqs(r || []))
       ),
+      bridge.on('transfer:updated', () =>
+        bridge.getActiveTransfers().then((list) => setTransfers(list || []))
+      ),
       bridge.on('transfer:request_withdrawn', () =>
         bridge.getIncomingRequests().then((r) => setIncomingReqs(r || []))
       ),
@@ -177,7 +180,9 @@ export const App: React.FC = () => {
 
           if (completion.direction === 'send') {
             const stillSending = all.some(
-              (t) => t.direction === 'send' && (t.state === 'active' || t.state === 'queued')
+              (t) =>
+                t.direction === 'send' &&
+                (t.state === 'active' || t.state === 'queued' || t.state === 'preparing')
             );
             if (!stillSending) {
               setCompletionMsg('Your files have been sent successfully. You can safely close EtherShare.');

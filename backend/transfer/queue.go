@@ -61,6 +61,28 @@ func (q *Queue) Upsert(t *Transfer) error {
 	return nil
 }
 
+// Promote replaces a transfer with its final form unless it was cancelled meanwhile.
+// It reports whether the replacement happened; the check and the write are atomic, so a
+// cancel can never be overwritten.
+func (q *Queue) Promote(t *Transfer) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	cur, ok := q.transfers[t.ID]
+	if !ok || cur.State == StateCancelled {
+		return false
+	}
+	q.transfers[t.ID] = clone(t)
+	return true
+}
+
+// Clear forgets every transfer (used to simulate a fresh process in tests).
+func (q *Queue) Clear() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.transfers = make(map[string]*Transfer)
+	q.order = nil
+}
+
 // Get returns a transfer by ID.
 func (q *Queue) Get(id string) (*Transfer, bool) {
 	q.mu.RLock()

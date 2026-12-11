@@ -12,12 +12,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"ethershare/backend/connection"
 	"ethershare/backend/discovery"
+	"ethershare/backend/files"
 	"ethershare/backend/network"
+	"ethershare/backend/protocol"
 	"ethershare/backend/security"
 	"ethershare/backend/storage"
 	"ethershare/backend/transfer"
@@ -202,7 +205,7 @@ func TestReceiverPauseThenSenderResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +232,7 @@ func TestReceiverCanResumeItsOwnPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +259,7 @@ func TestResumeRequestIsOnlyHonouredForPausedOwnTransfers(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	// Running (not paused) transfers are not resumable, from either side.
 	if err := receiver.ResumeTransfer(id); err == nil {
 		t.Fatal("resume of an active transfer was accepted")
@@ -275,7 +278,7 @@ func TestReceiverCancelStopsBothSides(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := receiver.CancelTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +301,7 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +336,7 @@ func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +349,7 @@ func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte
 // restart simulates closing and reopening the app: memory is lost, the database stays.
 func restart(t *testing.T, s *Service) {
 	t.Helper()
-	s.transferQueue = transfer.NewQueue(2, nil)
+	s.transferQueue.Clear() // keep the same queue object: old goroutines may still hold it
 	s.mu.Lock()
 	s.outboundJobs = map[string]*outboundJob{}
 	s.pausedIDs = map[string]bool{}
@@ -443,7 +446,7 @@ func TestSenderPauseThenSenderResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := sender.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +512,7 @@ func TestSenderCancelStopsBothSidesAndRemovesPartials(t *testing.T) {
 		t.Fatal(err)
 	}
 	accept(t, receiver, id)
-	eventually(t, "streaming", func() bool { return streaming(receiver, id) })
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
 	if err := sender.CancelTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -625,4 +628,199 @@ func TestDeviceNameIsValidated(t *testing.T) {
 	if got := svc.securityMgr.GetIdentity().DisplayName; got != "Desmond's PC" {
 		t.Fatalf("display name = %q, want trimmed value", got)
 	}
+}
+
+func TestSendReturnsBeforeHashingAndShowsPreparing(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, data := bigFile(t)
+	start := time.Now()
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := sender.transferQueue.State(id); got != transfer.StatePreparing {
+		t.Fatalf("state right after SendFiles = %q (call took %v), want preparing", got, time.Since(start))
+	}
+	accept(t, receiver, id)
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	if !bytes.Equal(receivedFile(t, receiver, "big.bin"), data) {
+		t.Fatal("file differs")
+	}
+}
+
+func TestCancelDuringPreparingSendsNothing(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "cancelled", func() bool {
+		st, _ := sender.transferQueue.State(id)
+		return st == transfer.StateCancelled
+	})
+	time.Sleep(1500 * time.Millisecond) // hashing would have finished and offered by now
+	if n := len(receiver.GetIncomingRequests()); n != 0 {
+		t.Fatalf("receiver got %d offers from a cancelled transfer", n)
+	}
+	if st, _ := sender.transferQueue.State(id); st != transfer.StateCancelled {
+		t.Fatalf("state = %q after the dust settled, want cancelled", st)
+	}
+	if rec, err := sender.transferStore.GetTransfer(id); err == nil && rec.Status != "cancelled" {
+		t.Fatalf("persisted status = %q, want cancelled or absent", rec.Status)
+	}
+}
+
+func TestBadSelectionIsStillReportedImmediately(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.txt")
+	os.WriteFile(target, []byte("x"), 0o600)
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+	if _, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{link}); err == nil {
+		t.Fatal("symlink selection accepted")
+	}
+}
+
+// pausedPairWithPath is pausedPair that also returns the source file's path.
+func pausedPairWithPath(t *testing.T) (sender, receiver *Service, id, path string) {
+	t.Helper()
+	sender, receiver = pairedServices(t)
+	path, _ = bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) })
+	if err := receiver.PauseTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both sides to pause", func() bool {
+		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
+	})
+	return sender, receiver, id, path
+}
+
+func editInPlace(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("EDITED"), 10); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResumeRefusedUpFrontWhenSourceChangedWhilePaused(t *testing.T) {
+	sender, _, id, path := pausedPairWithPath(t)
+	editInPlace(t, path)
+	err := sender.ResumeTransfer(id)
+	if err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("resume error = %v, want a 'changed' refusal", err)
+	}
+	if got := status(sender, id); got != "paused" {
+		t.Fatalf("status = %q, want it left paused", got)
+	}
+}
+
+func TestResumeAfterSenderRestartFailsClearlyWhenSourceChanged(t *testing.T) {
+	sender, receiver, id, path := pausedPairWithPath(t)
+	restart(t, sender)
+	editInPlace(t, path)
+	if err := receiver.ResumeTransfer(id); err != nil {
+		t.Fatal(err) // the request itself is accepted; verification runs in the background
+	}
+	eventually(t, "sender to fail the transfer", func() bool {
+		return status(sender, id) == "failed"
+	})
+	rec, _ := sender.transferStore.GetTransfer(id)
+	if rec == nil || !strings.Contains(rec.ErrorMessage, "changed") {
+		t.Fatalf("failure message = %+v, want it to say the source changed", rec)
+	}
+	if got := status(receiver, id); got == "completed" {
+		t.Fatal("receiver completed a transfer whose source changed")
+	}
+}
+
+func TestDiskCheckSubtractsAlreadyReceivedBytes(t *testing.T) {
+	_, receiver := pairedServices(t)
+	recv := receiver.settingsStore.GetReceiveDirectory()
+	offer := &protocol.FileOfferMessage{TransferID: "t-disk", TotalSize: 1000, Files: []protocol.ManifestEntry{
+		{FileID: 1, RelativePath: "a.bin", SizeBytes: 600}, {FileID: 2, RelativePath: "b.bin", SizeBytes: 400},
+	}}
+	if got := receiver.bytesStillNeeded(offer, recv); got != 1000 {
+		t.Fatalf("fresh transfer needs %d, want 1000", got)
+	}
+	w, err := files.NewSafeWriter(recv, filepath.Join(receiver.dataDir, "tmp"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(w.TempPathFor("t-disk", 1, "a.bin"), bytes.Repeat([]byte("x"), 500), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := receiver.bytesStillNeeded(offer, recv); got != 500 {
+		t.Fatalf("with 500 bytes already received needs %d, want 500", got)
+	}
+}
+
+func TestCancelPausedReceiveDeletesPartialsNow(t *testing.T) {
+	_, receiver, id, _ := pausedPairWithPath(t)
+	tmp := filepath.Join(receiver.dataDir, "tmp")
+	if left, _ := os.ReadDir(tmp); len(left) == 0 {
+		t.Fatal("test setup: expected a partial file while paused")
+	}
+	if err := receiver.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("%d partial files left after cancelling a paused receive", len(left))
+	}
+	if got := status(receiver, id); got != "cancelled" {
+		t.Fatalf("status = %q, want cancelled", got)
+	}
+}
+
+func TestCancelInterruptedReceiveAfterRestart(t *testing.T) {
+	_, receiver, id, _ := pausedPairWithPath(t)
+	restart(t, receiver)
+	if err := receiver.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(receiver.dataDir, "tmp")); len(left) != 0 {
+		t.Fatalf("%d partial files left", len(left))
+	}
+	if got := status(receiver, id); got != "cancelled" {
+		t.Fatalf("status = %q, want cancelled", got)
+	}
+	// A cancelled receive must stay cancelled: no resume.
+	if err := receiver.ResumeTransfer(id); err == nil {
+		t.Fatal("cancelled receive could be resumed")
+	}
+}
+
+// hasPartial reports whether the receiver already has bytes in a partial file, so tests
+// that pause or cancel do so mid-file rather than before any data arrived.
+func hasPartial(s *Service) bool {
+	entries, _ := os.ReadDir(filepath.Join(s.dataDir, "tmp"))
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
 }

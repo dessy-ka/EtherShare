@@ -397,7 +397,9 @@ func (s *Service) SendFiles(peerID string, paths []string) (string, error) {
 	}
 
 	id := s.securityMgr.GetIdentity()
-	manifest, err := files.BuildManifest(id.DeviceID, id.DisplayName, paths)
+	// Planning only reads names and sizes, so bad selections (symlinks, too many files,
+	// too large) are still reported right away; hashing runs in the background.
+	manifest, err := files.PlanManifest(id.DeviceID, id.DisplayName, paths)
 	if err != nil {
 		return "", err
 	}
@@ -408,41 +410,98 @@ func (s *Service) SendFiles(peerID string, paths []string) (string, error) {
 		PeerName:   peer.DeviceName,
 		Direction:  "send",
 		TotalBytes: manifest.TotalSize,
-		State:      transfer.StateQueued,
+		State:      transfer.StatePreparing,
 		StartedAt:  time.Now(),
 	}
+	if err := s.transferQueue.Add(t); err != nil {
+		return "", err
+	}
+	prepCtx, cancel := context.WithCancel(s.ctx)
+	s.mu.Lock()
+	s.activeCancels[t.ID] = cancel
+	s.mu.Unlock()
+
+	go s.prepareAndStart(prepCtx, cancel, t, *peer, manifest, id.DeviceID)
+	return t.ID, nil
+}
+
+// prepareAndStart hashes the selection (the slow part for big folders), then persists
+// and starts the transfer. A cancel during hashing stops it without sending anything.
+func (s *Service) prepareAndStart(ctx context.Context, cancel context.CancelFunc, t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest, senderID string) {
+	release := func() {
+		s.mu.Lock()
+		delete(s.activeCancels, t.ID)
+		s.mu.Unlock()
+		cancel()
+	}
+	var lastEmit time.Time
+	err := manifest.ComputeHashes(ctx, func(hashed int64) {
+		if time.Since(lastEmit) < 200*time.Millisecond {
+			return
+		}
+		lastEmit = time.Now()
+		s.transferQueue.UpdateProgress(transfer.TransferProgress{TransferID: t.ID, BytesTransferred: hashed, TotalBytes: manifest.TotalSize})
+		s.emitEvent("transfer:progress", map[string]any{"transfer_id": t.ID, "state": string(transfer.StatePreparing), "bytes_transferred": hashed, "total_bytes": manifest.TotalSize, "percentage": preparePercent(hashed, manifest.TotalSize)})
+	})
+	if err != nil {
+		release()
+		if state, _ := s.transferQueue.State(t.ID); state == transfer.StateCancelled || ctx.Err() != nil {
+			_ = s.transferQueue.Cancel(t.ID)
+			s.emitEvent("transfer:cancelled", map[string]string{"transfer_id": t.ID})
+			return
+		}
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, err.Error())
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": err.Error()})
+		return
+	}
+	// Cancelled in the instant hashing finished.
+	if state, _ := s.transferQueue.State(t.ID); state == transfer.StateCancelled {
+		release()
+		return
+	}
+
+	// Duplicate same-name files may have been dropped; reflect the final manifest.
+	t.TotalBytes = manifest.TotalSize
+	t.Files = t.Files[:0]
 	for _, mf := range manifest.Files {
-		srcPath := manifest.SourcePaths[mf.FileID]
 		t.Files = append(t.Files, transfer.TransferFile{
 			ID:           mf.FileID,
 			Name:         filepath.Base(mf.RelativePath),
 			RelativePath: mf.RelativePath,
-			SourcePath:   srcPath,
+			SourcePath:   manifest.SourcePaths[mf.FileID],
 			Size:         mf.SizeBytes,
 			SHA256:       mf.SHA256,
 			State:        transfer.StatePending,
 		})
 	}
-
 	fileRecords := make([]storage.TransferFileRecord, 0, len(t.Files))
 	for _, tf := range t.Files {
 		fileRecords = append(fileRecords, storage.TransferFileRecord{FileID: tf.ID, TransferID: t.ID, FileName: tf.Name, RelativePath: tf.RelativePath, SourcePath: tf.SourcePath, FileSize: tf.Size, SHA256: tf.SHA256, Status: string(transfer.StatePending)})
 	}
-	if err := s.transferStore.StartTransfer(storage.TransferRecord{TransferID: t.ID, SenderID: id.DeviceID, ReceiverID: peer.DeviceID, Direction: "send", TotalBytes: t.TotalBytes, FileCount: len(t.Files), Status: string(transfer.StatePending)}, fileRecords); err != nil {
-		return "", fmt.Errorf("save transfer before sending: %w", err)
+	if err := s.transferStore.StartTransfer(storage.TransferRecord{TransferID: t.ID, SenderID: senderID, ReceiverID: peer.DeviceID, Direction: "send", TotalBytes: t.TotalBytes, FileCount: len(t.Files), Status: string(transfer.StatePending)}, fileRecords); err != nil {
+		release()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, "save transfer before sending: "+err.Error())
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": err.Error()})
+		return
 	}
-	if err := s.transferQueue.Add(t); err != nil {
-		_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateFailed), 0)
-		return "", err
+	// Replace the placeholder with the final transfer (files, totals) in one step.
+	t.State = transfer.StateQueued
+	if !s.transferQueue.Promote(t) {
+		// Cancelled while the record was being saved.
+		release()
+		_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateCancelled), 0)
+		return
 	}
 
-	job := &outboundJob{transfer: t, peer: *peer, manifest: manifest}
+	job := &outboundJob{transfer: t, peer: peer, manifest: manifest}
 	s.mu.Lock()
 	s.outboundJobs[t.ID] = job
+	delete(s.activeCancels, t.ID)
 	s.mu.Unlock()
+	cancel()
+	s.emitEvent("transfer:updated", map[string]string{"transfer_id": t.ID})
 
-	go s.executeOutboundTransfer(t, *peer, manifest)
-	return t.ID, nil
+	s.executeOutboundTransfer(t, peer, manifest)
 }
 
 func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest) {
@@ -747,10 +806,11 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			// Enforce free disk space before accepting offer
 			recvDir := s.settingsStore.GetReceiveDirectory()
 			if freeBytes, diskErr := winplatform.GetFreeDiskSpace(recvDir); diskErr == nil {
-				if uint64(offer.TotalSize) > freeBytes {
+				need := s.bytesStillNeeded(&offer, recvDir)
+				if uint64(need) > freeBytes {
 					rej, _ := protocol.NewJSONFrame(protocol.MsgFileReject, offer.TransferID, protocol.TransferStatusMessage{
 						TransferID:   offer.TransferID,
-						ErrorMessage: fmt.Sprintf("insufficient disk space (need %d bytes, %d available)", offer.TotalSize, freeBytes),
+						ErrorMessage: fmt.Sprintf("insufficient disk space (need %d bytes, %d available)", need, freeBytes),
 					})
 					_ = sess.Send(rej)
 					return
@@ -1101,6 +1161,12 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	} else if state != transfer.StatePaused {
 		return fmt.Errorf("transfer is %s, not paused", state)
 	}
+	if hasJob {
+		// Refuse up front rather than send everything and fail at the final checksum.
+		if err := job.manifest.VerifySourcesUnchanged(); err != nil {
+			return err
+		}
+	}
 	if err := s.transferQueue.Resume(transferID); err != nil {
 		return err
 	}
@@ -1142,7 +1208,7 @@ func (s *Service) RetryTransfer(transferID string) error {
 		}
 		id := s.securityMgr.GetIdentity()
 		manifest := &files.Manifest{TransferID: transferID, SenderID: id.DeviceID, SenderName: id.DisplayName, ProtocolVersion: protocol.ProtocolVersion, TotalSize: rec.TotalBytes, SourcePaths: make(map[uint32]string)}
-		t := &transfer.Transfer{ID: transferID, PeerID: peer.DeviceID, PeerName: peer.DeviceName, Direction: "send", TotalBytes: rec.TotalBytes, State: transfer.StateQueued, StartedAt: time.Now()}
+		t := &transfer.Transfer{ID: transferID, PeerID: peer.DeviceID, PeerName: peer.DeviceName, Direction: "send", TotalBytes: rec.TotalBytes, State: transfer.StatePreparing, StartedAt: time.Now()}
 		for i, f := range storedFiles {
 			info, err := os.Stat(f.SourcePath)
 			if err != nil || !info.Mode().IsRegular() {
@@ -1150,10 +1216,6 @@ func (s *Service) RetryTransfer(transferID string) error {
 			}
 			if info.Size() != f.FileSize {
 				return fmt.Errorf("retry source %q changed size; select it again", f.SourcePath)
-			}
-			sum, err := files.ComputeSHA256(f.SourcePath)
-			if err != nil || sum != f.SHA256 {
-				return fmt.Errorf("retry source %q changed; select it again", f.SourcePath)
 			}
 			fileID := f.FileID
 			if fileID == 0 {
@@ -1167,12 +1229,26 @@ func (s *Service) RetryTransfer(transferID string) error {
 			return err
 		}
 		job = &outboundJob{transfer: t, peer: *peer, manifest: manifest}
+		prepCtx, cancel := context.WithCancel(s.ctx)
 		s.mu.Lock()
 		s.outboundJobs[transferID] = job
+		s.activeCancels[transferID] = cancel
 		s.mu.Unlock()
-	} else if _, ok := s.transferQueue.Get(transferID); !ok {
-		if err := s.transferQueue.Add(job.transfer); err != nil {
+		// Re-hashing the sources can take minutes for big transfers; do it in the
+		// background so this call (and a receiver waiting for our answer) returns now.
+		go s.verifySourcesAndStart(prepCtx, cancel, t, *peer, manifest, storedFiles)
+		return nil
+	} else {
+		if st, _ := s.transferQueue.State(transferID); st == transfer.StatePreparing {
+			return fmt.Errorf("transfer is still being prepared")
+		}
+		if err := job.manifest.VerifySourcesUnchanged(); err != nil {
 			return err
+		}
+		if _, ok := s.transferQueue.Get(transferID); !ok {
+			if err := s.transferQueue.Add(job.transfer); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.transferQueue.UpdateState(transferID, transfer.StateQueued, ""); err != nil {
@@ -1190,7 +1266,16 @@ func (s *Service) CancelTransfer(transferID string) error {
 		return nil
 	}
 	if err := s.transferQueue.Cancel(transferID); err != nil {
-		return err
+		// Not in memory (the app was restarted): cancel a saved, resumable receive here.
+		rec, derr := s.transferStore.GetTransfer(transferID)
+		if derr != nil || rec == nil || rec.Direction != "receive" || !resumableReceiveStatus(rec.Status) {
+			return err
+		}
+		if uerr := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); uerr != nil {
+			return fmt.Errorf("persist cancelled transfer: %w", uerr)
+		}
+		files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
+		return nil
 	}
 	s.mu.Lock()
 	delete(s.pausedIDs, transferID)
@@ -1208,6 +1293,8 @@ func (s *Service) CancelTransfer(transferID string) error {
 	if err := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); err != nil {
 		return fmt.Errorf("persist cancelled transfer: %w", err)
 	}
+	// A receive that is not running (paused, interrupted) still has partial files.
+	files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
 	if cancel != nil {
 		cancel()
 	}
@@ -1865,4 +1952,107 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 		return
 	}
 	reply(protocol.MsgTransferResume, "")
+}
+
+func preparePercent(done, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return float64(done) / float64(total) * 100
+}
+
+// verifySourcesAndStart re-hashes the saved source files of a transfer rebuilt after a
+// restart, then queues it. Any changed file fails the transfer with a clear message
+// instead of sending data the receiver would reject at the final checksum.
+func (s *Service) verifySourcesAndStart(ctx context.Context, cancel context.CancelFunc, t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest, stored []storage.TransferFileRecord) {
+	release := func() {
+		s.mu.Lock()
+		delete(s.activeCancels, t.ID)
+		s.mu.Unlock()
+		cancel()
+	}
+	fail := func(msg string) {
+		release()
+		s.mu.Lock()
+		delete(s.outboundJobs, t.ID)
+		s.mu.Unlock()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, msg)
+		_ = s.transferStore.FailTransfer(t.ID, msg)
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": msg})
+	}
+	var hashed int64
+	var lastEmit time.Time
+	for i, f := range stored {
+		sum, err := files.ComputeSHA256Ctx(ctx, f.SourcePath, func(n int) {
+			hashed += int64(n)
+			if time.Since(lastEmit) >= 200*time.Millisecond {
+				lastEmit = time.Now()
+				s.transferQueue.UpdateProgress(transfer.TransferProgress{TransferID: t.ID, BytesTransferred: hashed, TotalBytes: manifest.TotalSize})
+				s.emitEvent("transfer:progress", map[string]any{"transfer_id": t.ID, "state": string(transfer.StatePreparing), "bytes_transferred": hashed, "total_bytes": manifest.TotalSize, "percentage": preparePercent(hashed, manifest.TotalSize)})
+			}
+		})
+		if ctx.Err() != nil {
+			release()
+			return // cancelled: CancelTransfer already recorded it
+		}
+		if err != nil || sum != f.SHA256 {
+			fail(fmt.Sprintf("source %q changed since it was selected; select it again", f.SourcePath))
+			return
+		}
+		_ = i
+	}
+	if info := manifest.SourcePaths; info != nil {
+		manifest.Stamps = make(map[uint32]files.SourceStamp, len(manifest.Files))
+		for _, mf := range manifest.Files {
+			if st, err := os.Stat(manifest.SourcePaths[mf.FileID]); err == nil {
+				manifest.Stamps[mf.FileID] = files.SourceStamp{Size: st.Size(), ModTime: st.ModTime()}
+			}
+		}
+	}
+	t.State = transfer.StateQueued
+	if !s.transferQueue.Promote(t) {
+		release()
+		return
+	}
+	if err := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateQueued), 0); err != nil {
+		release()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, err.Error())
+		return
+	}
+	release()
+	s.emitEvent("transfer:updated", map[string]string{"transfer_id": t.ID})
+	s.executeOutboundTransfer(t, peer, manifest)
+}
+
+// bytesStillNeeded is the space the receive folder must have for an offer. Bytes
+// already received into partial files on the same volume are not needed again, so a
+// nearly finished resume is not refused on a nearly full disk.
+func (s *Service) bytesStillNeeded(offer *protocol.FileOfferMessage, recvDir string) int64 {
+	tmpDir := filepath.Join(s.dataDir, "tmp")
+	if !sameVolume(recvDir, tmpDir) {
+		return offer.TotalSize
+	}
+	w, err := files.NewSafeWriter(recvDir, tmpDir, nil)
+	if err != nil {
+		return offer.TotalSize
+	}
+	need := offer.TotalSize
+	for _, f := range offer.Files {
+		need -= w.PartialOffset(offer.TransferID, f.FileID, f.RelativePath, f.SizeBytes)
+	}
+	if need < 0 {
+		need = 0
+	}
+	return need
+}
+
+// sameVolume reports whether two paths are on the same drive (Windows) or, where drives
+// do not exist, assumes they are.
+func sameVolume(a, b string) bool {
+	va, errA := filepath.Abs(a)
+	vb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(filepath.VolumeName(va), filepath.VolumeName(vb))
 }

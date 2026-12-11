@@ -62,6 +62,7 @@ export interface SelectedFileInfo {
 
 export type TransferState =
   | 'pending'
+  | 'preparing'
   | 'queued'
   | 'active'
   | 'paused'

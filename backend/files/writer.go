@@ -276,3 +276,17 @@ func uniquePath(p string) string {
 	}
 	return p
 }
+
+// RemoveTransferTemps deletes every partial file belonging to one transfer.
+func RemoveTransferTemps(tempDir, transferID string) {
+	prefix := SanitizeFileName(transferID) + "_"
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), TempFileSuffix) {
+			_ = os.Remove(filepath.Join(tempDir, e.Name()))
+		}
+	}
+}

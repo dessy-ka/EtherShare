@@ -14,6 +14,7 @@ var (
 )
 
 const (
+	StatePreparing   TransferState = "preparing" // hashing the selection; in memory only
 	StatePending     TransferState = "pending"
 	StateQueued      TransferState = "queued"
 	StateActive      TransferState = "active"

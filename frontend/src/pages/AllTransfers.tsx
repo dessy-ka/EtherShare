@@ -27,14 +27,15 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
   const [page, setPage] = useState(1);
 
   const activeCount = useMemo(
-    () => transfers.filter((t) => t.state === 'active' || t.state === 'queued' || t.state === 'paused').length,
+    () => transfers.filter((t) => t.state === 'active' || t.state === 'queued' || t.state === 'preparing' || t.state === 'paused').length,
     [transfers]
   );
 
   const filtered = useMemo(() => {
     return transfers.filter((t) => {
       if (filter === 'all') return true;
-      if (filter === 'active') return t.state === 'active' || t.state === 'queued' || t.state === 'paused';
+      if (filter === 'active')
+        return t.state === 'active' || t.state === 'queued' || t.state === 'preparing' || t.state === 'paused';
       if (filter === 'completed') return t.state === 'completed';
       if (filter === 'failed') return t.state === 'failed' || t.state === 'cancelled' || t.state === 'interrupted';
       return true;

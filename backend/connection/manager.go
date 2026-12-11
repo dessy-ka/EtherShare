@@ -20,7 +20,13 @@ type Manager struct {
 	onNew    []func(*Session)
 	cancel   context.CancelFunc
 	running  bool
+
+	maxInbound int // concurrent inbound sessions allowed
 }
+
+// defaultMaxInbound bounds simultaneous inbound connections so a misbehaving computer
+// cannot exhaust memory with half-open handshakes.
+const defaultMaxInbound = 64
 
 // NewManager creates a new connection Manager.
 func NewManager(logger *slog.Logger) *Manager {
@@ -28,10 +34,11 @@ func NewManager(logger *slog.Logger) *Manager {
 		logger = slog.Default()
 	}
 	return &Manager{
-		listener: NewListener(logger),
-		dialer:   NewDialer(5*time.Second, logger),
-		logger:   logger.With("component", "connection.manager"),
-		sessions: make(map[string]*Session),
+		listener:   NewListener(logger),
+		dialer:     NewDialer(5*time.Second, logger),
+		logger:     logger.With("component", "connection.manager"),
+		sessions:   make(map[string]*Session),
+		maxInbound: defaultMaxInbound,
 	}
 }
 
@@ -172,6 +179,12 @@ func (m *Manager) acceptLoop(ctx context.Context) {
 		}
 		backoff = 50 * time.Millisecond
 
+		if m.inboundCount() >= m.maxInbound {
+			m.logger.Warn("too many inbound connections; refusing one", "remote", conn.RemoteAddr())
+			_ = conn.Close()
+			continue
+		}
+
 		sess := NewSession(conn, "inbound", m.logger)
 		m.register(sess)
 		m.mu.RLock()
@@ -194,4 +207,16 @@ func (m *Manager) register(sess *Session) {
 		delete(m.sessions, sess.ID)
 		m.mu.Unlock()
 	})
+}
+
+func (m *Manager) inboundCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.Direction == "inbound" {
+			n++
+		}
+	}
+	return n
 }

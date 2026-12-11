@@ -82,7 +82,10 @@ export const Send: React.FC<SendProps> = ({
   const outgoingActive = activeTransfers.filter(
     (t) =>
       t.direction === 'send' &&
-      (t.state === 'active' || t.state === 'queued' || t.state === 'paused')
+      (t.state === 'active' ||
+        t.state === 'queued' ||
+        t.state === 'preparing' ||
+        t.state === 'paused')
   );
   const deviceEmptyCopy = (() => {
     switch (networkStatus?.status) {
@@ -163,7 +166,9 @@ export const Send: React.FC<SendProps> = ({
                   <div
                     key={p.device_id}
                     className={`device ${isSelected ? 'selected' : ''}`}
-                    onClick={() => onSelectPeer(p.device_id)}
+                    onClick={() => isOnline && onSelectPeer(p.device_id)}
+                    aria-disabled={!isOnline}
+                    style={isOnline ? undefined : { opacity: 0.6, cursor: 'not-allowed' }}
                   >
                     <div className="deviceicon">
                       <Monitor size={19} strokeWidth={1.9} aria-hidden="true" />
@@ -282,7 +287,12 @@ export const Send: React.FC<SendProps> = ({
             <button
               type="button"
               className="primary"
-              disabled={sending || selectedFiles.length === 0 || !selectedPeerID}
+              disabled={
+                sending ||
+                selectedFiles.length === 0 ||
+                !selectedPeerID ||
+                peers.find((p) => p.device_id === selectedPeerID)?.state === 'offline'
+              }
               onClick={onSend}
             >
               {sending ? (
