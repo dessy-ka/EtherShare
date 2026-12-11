@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"ethershare/backend/connection"
 	"ethershare/backend/discovery"
@@ -1347,7 +1350,31 @@ func (s *Service) GetSettings() (map[string]string, error) {
 	return all, nil
 }
 
+// validDeviceName trims and checks the name other computers will see.
+func validDeviceName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("device name cannot be empty")
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return "", fmt.Errorf("device name must be at most 64 characters")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("device name contains invalid characters")
+		}
+	}
+	return name, nil
+}
+
 func (s *Service) UpdateSetting(key, value string) error {
+	if key == "device_name" {
+		name, err := validDeviceName(value)
+		if err != nil {
+			return err
+		}
+		value = name
+	}
 	if err := s.settingsStore.Set(key, value); err != nil {
 		return err
 	}

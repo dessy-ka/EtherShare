@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { NetworkStatus, TrustedDevice } from '../types/ethershare';
 import { DiagnosticsPanel } from '../components/DiagnosticsPanel';
 import { AppearanceDropdown } from '../components/AppearanceDropdown';
@@ -39,6 +39,20 @@ export const Settings: React.FC<SettingsProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+
+  // Edit locally and save once on blur/Enter: saving per keystroke broadcast half-typed
+  // names to other computers and could persist an empty name.
+  const savedName = settings['device_name'] || '';
+  const [nameDraft, setNameDraft] = useState(savedName);
+  useEffect(() => setNameDraft(savedName), [savedName]);
+  const commitName = () => {
+    const next = nameDraft.trim();
+    if (!next) {
+      setNameDraft(savedName);
+    } else if (next !== savedName) {
+      onUpdateSetting('device_name', next);
+    }
+  };
 
   const launchAtStartup = settings['start_with_windows'] === '1';
   const showNotifications = settings['show_notifications'] !== '0';
@@ -106,8 +120,13 @@ export const Settings: React.FC<SettingsProps> = ({
               <input
                 className="setting-input"
                 type="text"
-                value={settings['device_name'] || ''}
-                onChange={(e) => onUpdateSetting('device_name', e.target.value)}
+                value={nameDraft}
+                maxLength={64}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onBlur={commitName}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
               />
             </div>
 

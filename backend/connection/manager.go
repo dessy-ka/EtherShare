@@ -2,6 +2,7 @@ package connection
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -97,9 +98,7 @@ func (m *Manager) Connect(ctx context.Context, peerIP net.IP, port int, localIPv
 	}
 
 	sess := NewSession(conn, "outbound", m.logger)
-	m.mu.Lock()
-	m.sessions[sess.ID] = sess
-	m.mu.Unlock()
+	m.register(sess)
 	return sess, nil
 }
 
@@ -151,26 +150,48 @@ func (m *Manager) OnNewSession(handler func(*Session)) {
 }
 
 func (m *Manager) acceptLoop(ctx context.Context) {
+	backoff := 50 * time.Millisecond
 	for {
 		conn, err := m.listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// A transient failure (for example running out of file handles) must not
+			// stop the app from ever receiving again: back off and keep accepting.
+			m.logger.Warn("accept error, retrying", "error", err, "backoff", backoff)
 			select {
 			case <-ctx.Done():
 				return
-			default:
-				m.logger.Debug("accept error", "error", err)
-				return
+			case <-time.After(backoff):
 			}
+			if backoff < time.Second {
+				backoff *= 2
+			}
+			continue
 		}
+		backoff = 50 * time.Millisecond
 
 		sess := NewSession(conn, "inbound", m.logger)
-		m.mu.Lock()
-		m.sessions[sess.ID] = sess
+		m.register(sess)
+		m.mu.RLock()
 		handlers := append([]func(*Session){}, m.onNew...)
-		m.mu.Unlock()
+		m.mu.RUnlock()
 
 		for _, h := range handlers {
 			go h(sess)
 		}
 	}
+}
+
+// register tracks a session until it is closed, so finished transfers do not accumulate.
+func (m *Manager) register(sess *Session) {
+	m.mu.Lock()
+	m.sessions[sess.ID] = sess
+	m.mu.Unlock()
+	sess.SetOnClose(func() {
+		m.mu.Lock()
+		delete(m.sessions, sess.ID)
+		m.mu.Unlock()
+	})
 }

@@ -611,3 +611,18 @@ func TestRepeatedAcceptClicksNeverBlock(t *testing.T) {
 		return status(sender, id) == "completed" && status(receiver, id) == "completed"
 	})
 }
+
+func TestDeviceNameIsValidated(t *testing.T) {
+	svc := newTestService(t)
+	for _, bad := range []string{"", "   ", "a\x00b", "tab\there", string(bytes.Repeat([]byte("x"), 65))} {
+		if err := svc.UpdateSetting("device_name", bad); err == nil {
+			t.Fatalf("device name %q accepted", bad)
+		}
+	}
+	if err := svc.UpdateSetting("device_name", "  Desmond's PC  "); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.securityMgr.GetIdentity().DisplayName; got != "Desmond's PC" {
+		t.Fatalf("display name = %q, want trimmed value", got)
+	}
+}

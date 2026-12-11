@@ -46,6 +46,7 @@ type Session struct {
 	mu      sync.Mutex
 	writeMu sync.Mutex
 	readMu  sync.Mutex
+	onClose func()
 }
 
 // NewSession wraps an accepted or dialed net.Conn as a Session.
@@ -209,12 +210,24 @@ func (s *Session) Close() error {
 	}
 	s.State = SessionClosed
 	c := s.conn
+	onClose := s.onClose
+	s.onClose = nil
 	s.mu.Unlock()
 
+	if onClose != nil {
+		onClose()
+	}
 	if c != nil {
 		return c.Close()
 	}
 	return nil
+}
+
+// SetOnClose registers a function called once when the session is closed.
+func (s *Session) SetOnClose(fn func()) {
+	s.mu.Lock()
+	s.onClose = fn
+	s.mu.Unlock()
 }
 
 // StartHeartbeat periodically sends PING frames to monitor connection health.
