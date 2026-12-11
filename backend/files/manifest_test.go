@@ -1,6 +1,8 @@
 package files
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -117,4 +119,53 @@ func makeDuplicateNamedFiles(t *testing.T, leftData, rightData []byte) (string, 
 		t.Fatal(err)
 	}
 	return first, second
+}
+
+func TestValidateManifestRejectsOverflowAndBadHash(t *testing.T) {
+	good := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	mk := func(sizes ...int64) *protocol.FileOfferMessage {
+		o := &protocol.FileOfferMessage{TransferID: "t", SenderID: "s", ProtocolVersion: 1}
+		for i, sz := range sizes {
+			o.Files = append(o.Files, protocol.ManifestEntry{FileID: uint32(i + 1), RelativePath: string(rune('a'+i)) + ".bin", SizeBytes: sz, SHA256: good, Type: "file"})
+		}
+		return o
+	}
+	// Four files of 2^62 wrap int64 to 0, matching TotalSize 0.
+	if err := ValidateManifest(mk(1<<62, 1<<62, 1<<62, 1<<62)); err == nil {
+		t.Fatal("overflowing sizes accepted")
+	}
+	o := mk(5)
+	o.TotalSize = 5
+	if err := ValidateManifest(o); err != nil {
+		t.Fatalf("valid manifest rejected: %v", err)
+	}
+	for _, h := range []string{"", "zz", good[:63], good[:63] + "g"} {
+		o.Files[0].SHA256 = h
+		if err := ValidateManifest(o); err == nil {
+			t.Fatalf("hash %q accepted", h)
+		}
+	}
+}
+
+func TestPlanManifestDoesNotReadContentsAndHashingCanBeCancelled(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(p, bytes.Repeat([]byte("z"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := PlanManifest("s", "S", []string{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Files[0].SHA256 != "" || m.TotalSize != 1<<20 {
+		t.Fatalf("plan hashed or mis-sized: %+v", m.Files[0])
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m.ComputeHashes(ctx, nil); err == nil {
+		t.Fatal("hashing ignored a cancelled context")
+	}
+	if err := m.ComputeHashes(context.Background(), nil); err != nil || len(m.Files[0].SHA256) != 64 {
+		t.Fatalf("hashing failed: %v", err)
+	}
 }

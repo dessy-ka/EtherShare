@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"ethershare/backend/connection"
 	"ethershare/backend/discovery"
@@ -99,10 +102,27 @@ type Service struct {
 	activeRunIDs   map[string]uint64
 	runSequence    uint64
 	pausedIDs      map[string]bool
+	resumeRequests map[string]time.Time // receive-side resumes we asked the sender for
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
+	inboundRuns    map[string]*inboundRun
 	recentErrors   []string
 }
+
+// inboundRun is an incoming transfer that is currently streaming.
+type inboundRun struct {
+	session *connection.Session
+	stop    error // set when this side asks the sender to pause or cancel; guarded by Service.mu
+}
+
+const (
+	handshakeTimeout = 30 * time.Second // silence allowed before an offer or during pairing
+	approvalTimeout  = 30 * time.Minute // how long an incoming offer waits for the user
+	transferIdle     = 2 * time.Minute  // silence allowed while receiving; no limit on total time
+)
+
+// stopGrace is how long the sender has to act on a pause or cancel before the receiver hangs up.
+const stopGrace = 5 * time.Second
 
 type outboundJob struct {
 	transfer *transfer.Transfer
@@ -207,6 +227,7 @@ func NewService(logger *slog.Logger, sender DesktopNotificationSender) (*Service
 		pausedIDs:      make(map[string]bool),
 		pausedRunIDs:   make(map[string]uint64),
 		outboundJobs:   make(map[string]*outboundJob),
+		inboundRuns:    make(map[string]*inboundRun),
 	}
 
 	return svc, nil
@@ -376,7 +397,9 @@ func (s *Service) SendFiles(peerID string, paths []string) (string, error) {
 	}
 
 	id := s.securityMgr.GetIdentity()
-	manifest, err := files.BuildManifest(id.DeviceID, id.DisplayName, paths)
+	// Planning only reads names and sizes, so bad selections (symlinks, too many files,
+	// too large) are still reported right away; hashing runs in the background.
+	manifest, err := files.PlanManifest(id.DeviceID, id.DisplayName, paths)
 	if err != nil {
 		return "", err
 	}
@@ -387,45 +410,102 @@ func (s *Service) SendFiles(peerID string, paths []string) (string, error) {
 		PeerName:   peer.DeviceName,
 		Direction:  "send",
 		TotalBytes: manifest.TotalSize,
-		State:      transfer.StateQueued,
+		State:      transfer.StatePreparing,
 		StartedAt:  time.Now(),
 	}
+	if err := s.transferQueue.Add(t); err != nil {
+		return "", err
+	}
+	prepCtx, cancel := context.WithCancel(s.ctx)
+	s.mu.Lock()
+	s.activeCancels[t.ID] = cancel
+	s.mu.Unlock()
+
+	go s.prepareAndStart(prepCtx, cancel, t, *peer, manifest, id.DeviceID)
+	return t.ID, nil
+}
+
+// prepareAndStart hashes the selection (the slow part for big folders), then persists
+// and starts the transfer. A cancel during hashing stops it without sending anything.
+func (s *Service) prepareAndStart(ctx context.Context, cancel context.CancelFunc, t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest, senderID string) {
+	release := func() {
+		s.mu.Lock()
+		delete(s.activeCancels, t.ID)
+		s.mu.Unlock()
+		cancel()
+	}
+	var lastEmit time.Time
+	err := manifest.ComputeHashes(ctx, func(hashed int64) {
+		if time.Since(lastEmit) < 200*time.Millisecond {
+			return
+		}
+		lastEmit = time.Now()
+		s.transferQueue.UpdateProgress(transfer.TransferProgress{TransferID: t.ID, BytesTransferred: hashed, TotalBytes: manifest.TotalSize})
+		s.emitEvent("transfer:progress", map[string]any{"transfer_id": t.ID, "state": string(transfer.StatePreparing), "bytes_transferred": hashed, "total_bytes": manifest.TotalSize, "percentage": preparePercent(hashed, manifest.TotalSize)})
+	})
+	if err != nil {
+		release()
+		if state, _ := s.transferQueue.State(t.ID); state == transfer.StateCancelled || ctx.Err() != nil {
+			_ = s.transferQueue.Cancel(t.ID)
+			s.emitEvent("transfer:cancelled", map[string]string{"transfer_id": t.ID})
+			return
+		}
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, err.Error())
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": err.Error()})
+		return
+	}
+	// Cancelled in the instant hashing finished.
+	if state, _ := s.transferQueue.State(t.ID); state == transfer.StateCancelled {
+		release()
+		return
+	}
+
+	// Duplicate same-name files may have been dropped; reflect the final manifest.
+	t.TotalBytes = manifest.TotalSize
+	t.Files = t.Files[:0]
 	for _, mf := range manifest.Files {
-		srcPath := manifest.SourcePaths[mf.FileID]
 		t.Files = append(t.Files, transfer.TransferFile{
 			ID:           mf.FileID,
 			Name:         filepath.Base(mf.RelativePath),
 			RelativePath: mf.RelativePath,
-			SourcePath:   srcPath,
+			SourcePath:   manifest.SourcePaths[mf.FileID],
 			Size:         mf.SizeBytes,
 			SHA256:       mf.SHA256,
 			State:        transfer.StatePending,
 		})
 	}
-
 	fileRecords := make([]storage.TransferFileRecord, 0, len(t.Files))
 	for _, tf := range t.Files {
 		fileRecords = append(fileRecords, storage.TransferFileRecord{FileID: tf.ID, TransferID: t.ID, FileName: tf.Name, RelativePath: tf.RelativePath, SourcePath: tf.SourcePath, FileSize: tf.Size, SHA256: tf.SHA256, Status: string(transfer.StatePending)})
 	}
-	if err := s.transferStore.StartTransfer(storage.TransferRecord{TransferID: t.ID, SenderID: id.DeviceID, ReceiverID: peer.DeviceID, Direction: "send", TotalBytes: t.TotalBytes, FileCount: len(t.Files), Status: string(transfer.StatePending)}, fileRecords); err != nil {
-		return "", fmt.Errorf("save transfer before sending: %w", err)
+	if err := s.transferStore.StartTransfer(storage.TransferRecord{TransferID: t.ID, SenderID: senderID, ReceiverID: peer.DeviceID, Direction: "send", TotalBytes: t.TotalBytes, FileCount: len(t.Files), Status: string(transfer.StatePending)}, fileRecords); err != nil {
+		release()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, "save transfer before sending: "+err.Error())
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": err.Error()})
+		return
 	}
-	if err := s.transferQueue.Add(t); err != nil {
-		_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateFailed), 0)
-		return "", err
+	// Replace the placeholder with the final transfer (files, totals) in one step.
+	t.State = transfer.StateQueued
+	if !s.transferQueue.Promote(t) {
+		// Cancelled while the record was being saved.
+		release()
+		_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateCancelled), 0)
+		return
 	}
 
-	job := &outboundJob{transfer: t, peer: *peer, manifest: manifest}
+	job := &outboundJob{transfer: t, peer: peer, manifest: manifest}
 	s.mu.Lock()
 	s.outboundJobs[t.ID] = job
+	delete(s.activeCancels, t.ID)
 	s.mu.Unlock()
+	cancel()
+	s.emitEvent("transfer:updated", map[string]string{"transfer_id": t.ID})
 
-	go s.executeOutboundTransfer(t, *peer, manifest)
-	return t.ID, nil
+	s.executeOutboundTransfer(t, peer, manifest)
 }
 
 func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest) {
-	if queued, ok := s.transferQueue.Get(t.ID); ok && queued.State == transfer.StatePaused {
+	if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
 		return
 	}
 	txCtx, cancel := context.WithCancel(s.ctx)
@@ -466,16 +546,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		return
 	}
 
-	// Prefer IPv6 link-local, fallback to IPv4
-	targetIP := peer.Addresses[0]
-	for _, a := range peer.Addresses {
-		if network.IsIPv6LinkLocal(a) {
-			targetIP = a
-			break
-		}
-	}
-
-	sess, err := s.connMgr.Connect(txCtx, targetIP, peer.Port, adapter.IPv6IfIndex)
+	sess, _, err := s.connectToPeer(txCtx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
 	if err != nil {
 		s.handleOutboundInterruption(t.ID, runID, err)
 		return
@@ -530,6 +601,10 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		if rejMsg.ErrorMessage != "" {
 			reason = rejMsg.ErrorMessage
 		}
+		if rejMsg.Status == string(transfer.StateCancelled) {
+			s.stoppedByReceiver(t.ID, runID, transfer.StateCancelled)
+			return
+		}
 		s.failTransfer(t.ID, reason)
 		return
 	}
@@ -550,39 +625,65 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateActive), 0)
 
 	progressCh := make(chan transfer.TransferProgress, 32)
+	progressDone := make(chan struct{})
 	go func() {
+		defer close(progressDone)
 		for p := range progressCh {
-			s.transferQueue.UpdateProgress(p)
-			s.emitEvent("transfer:progress", p)
+			s.forwardProgress(p)
 		}
 	}()
 
+	// The receiver can pause or cancel at any time, so read while sending.
+	replyCh := make(chan receiverReply, 1)
+	go func() {
+		reply := readReceiverReply(sess)
+		switch {
+		case reply.frame == nil:
+		case reply.frame.MsgType == protocol.MsgTransferPause:
+			s.stoppedByReceiver(t.ID, runID, transfer.StatePaused)
+			cancel()
+		case reply.frame.MsgType == protocol.MsgTransferCancel:
+			s.stoppedByReceiver(t.ID, runID, transfer.StateCancelled)
+			cancel()
+		}
+		replyCh <- reply
+	}()
+
 	sender := transfer.NewSender(s.settingsStore.GetChunkSize(), s.logger)
-	err = sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
+	sendErr := sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
 	close(progressCh)
+	<-progressDone
 
-	if err != nil {
-		s.handleOutboundInterruption(t.ID, runID, err)
-		return
+	var reply receiverReply
+	if sendErr == nil {
+		reply = <-replyCh
+	} else {
+		// A failed write may be the receiver hanging up; give its explanation a moment to arrive.
+		select {
+		case reply = <-replyCh:
+		case <-time.After(time.Second):
+		}
 	}
 
-	// Wait for receiver's verification ACK (MsgTransferComplete or MsgTransferError)
-	ack, err := sess.Receive()
-	if err != nil {
-		s.handleOutboundInterruption(t.ID, runID, fmt.Errorf("missing receiver verification ack: %w", err))
-		return
-	}
-	if ack.MsgType == protocol.MsgTransferError {
+	switch {
+	case reply.frame != nil && reply.frame.MsgType == protocol.MsgTransferError:
 		var errMsg protocol.TransferStatusMessage
-		_ = json.Unmarshal(ack.Payload, &errMsg)
+		_ = json.Unmarshal(reply.frame.Payload, &errMsg)
 		msg := errMsg.ErrorMessage
 		if msg == "" {
 			msg = "receiver verification failed"
 		}
 		s.failTransfer(t.ID, msg)
 		return
-	}
-	if ack.MsgType != protocol.MsgTransferComplete {
+	case reply.frame != nil && (reply.frame.MsgType == protocol.MsgTransferPause || reply.frame.MsgType == protocol.MsgTransferCancel):
+		return // already recorded by the reader
+	case sendErr != nil:
+		s.handleOutboundInterruption(t.ID, runID, sendErr)
+		return
+	case reply.err != nil:
+		s.handleOutboundInterruption(t.ID, runID, fmt.Errorf("missing receiver verification ack: %w", reply.err))
+		return
+	case reply.frame.MsgType != protocol.MsgTransferComplete:
 		s.failTransfer(t.ID, "unexpected completion response from receiver")
 		return
 	}
@@ -601,7 +702,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 
 func (s *Service) handleInboundSession(sess *connection.Session) {
 	defer sess.Close()
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, handshakeTimeout)
 	defer cancel()
 
 	tlsCfg, err := s.securityMgr.GetTLSConfig(false)
@@ -614,6 +715,9 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 	}
 
 	for {
+		if err := sess.Conn().SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+			return
+		}
 		frame, err := sess.Receive()
 		if err != nil {
 			return
@@ -634,18 +738,22 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.logger.Warn("pairing rejected: missing TLS peer certificate", "remote", remoteHost, "error", fpErr)
 				return
 			}
-			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame)
+			binding, err := sess.ChannelBinding()
+			if err != nil {
+				s.logger.Warn("pairing rejected: no TLS channel binding", "remote", remoteHost, "error", err)
+				return
+			}
+			res, err := s.securityMgr.AcceptPairing(sess.Conn(), remoteHost, frame, binding, certFP)
 			if err != nil {
 				s.logger.Warn("pairing failed", "remote", remoteHost, "error", err)
 				return
 			}
-			if res.PeerFingerprint != certFP {
-				s.logger.Warn("pairing rejected: fingerprint mismatch with TLS certificate", "remote", remoteHost)
-				_ = s.securityMgr.RevokeTrust(res.PeerID)
-				return
-			}
 			_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
 			s.emitEvent("peer:paired", res)
+			return
+
+		case protocol.MsgTransferResume:
+			s.handleResumeRequest(sess, frame)
 			return
 
 		case protocol.MsgFileOffer:
@@ -683,13 +791,26 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				return
 			}
 
+			// A transfer this side cancelled stays cancelled: refuse without prompting.
+			if prev, prevErr := s.transferStore.GetTransfer(offer.TransferID); prevErr == nil &&
+				prev.Direction == "receive" && prev.SenderID == authenticatedID && prev.Status == string(transfer.StateCancelled) {
+				rej, _ := protocol.NewJSONFrame(protocol.MsgFileReject, offer.TransferID, protocol.TransferStatusMessage{
+					TransferID:   offer.TransferID,
+					Status:       string(transfer.StateCancelled),
+					ErrorMessage: "Transfer was cancelled by the receiver",
+				})
+				_ = sess.Send(rej)
+				return
+			}
+
 			// Enforce free disk space before accepting offer
 			recvDir := s.settingsStore.GetReceiveDirectory()
 			if freeBytes, diskErr := winplatform.GetFreeDiskSpace(recvDir); diskErr == nil {
-				if uint64(offer.TotalSize) > freeBytes {
+				need := s.bytesStillNeeded(&offer, recvDir)
+				if uint64(need) > freeBytes {
 					rej, _ := protocol.NewJSONFrame(protocol.MsgFileReject, offer.TransferID, protocol.TransferStatusMessage{
 						TransferID:   offer.TransferID,
-						ErrorMessage: fmt.Sprintf("insufficient disk space (need %d bytes, %d available)", offer.TotalSize, freeBytes),
+						ErrorMessage: fmt.Sprintf("insufficient disk space (need %d bytes, %d available)", need, freeBytes),
 					})
 					_ = sess.Send(rej)
 					return
@@ -708,7 +829,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			autoAccept := isTrustedSender && s.settingsStore.GetWithDefault("auto_accept_trusted", "0") == "1"
 
 			var accepted bool
-			if autoAccept {
+			if autoAccept || s.consumeResumeRequest(offer.TransferID, authenticatedID) {
 				accepted = true
 			} else {
 				req := &IncomingRequest{
@@ -731,15 +852,41 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.emitEvent("transfer:requested", req)
 				s.notifyDesktop("Incoming transfer", fmt.Sprintf("%s wants to send %d file(s).", req.SenderName, req.FileCount))
 
+				// The sender sends nothing while it waits for our answer, so any read result
+				// means it hung up (cancelled, closed the app, lost the cable).
+				gone := make(chan struct{})
+				watcherDone := make(chan struct{})
+				_ = sess.Conn().SetReadDeadline(time.Time{})
+				go func() {
+					defer close(watcherDone)
+					var b [1]byte
+					if _, rerr := sess.Conn().Read(b[:]); rerr == nil || !errors.Is(rerr, os.ErrDeadlineExceeded) {
+						close(gone)
+					}
+				}()
+
+				senderGone := false
 				select {
 				case accepted = <-req.decisionCh:
-				case <-ctx.Done():
+				case <-gone:
+					senderGone = true
+				case <-time.After(approvalTimeout):
+					accepted = false
+				case <-s.ctx.Done():
 					accepted = false
 				}
+				// Stop the watcher before the connection is used again.
+				_ = sess.Conn().SetReadDeadline(time.Now())
+				<-watcherDone
+				_ = sess.Conn().SetReadDeadline(time.Time{})
 
 				s.mu.Lock()
 				delete(s.incomingReqs, offer.TransferID)
 				s.mu.Unlock()
+				if senderGone {
+					s.emitEvent("transfer:request_withdrawn", map[string]string{"transfer_id": offer.TransferID})
+					return
+				}
 			}
 
 			if !accepted {
@@ -817,6 +964,24 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				_ = sess.Send(rej)
 				return
 			}
+			// Register before accepting so Pause and Cancel work from the first byte.
+			run := &inboundRun{session: sess}
+			s.mu.Lock()
+			s.inboundRuns[t.ID] = run
+			s.mu.Unlock()
+			defer func() {
+				s.mu.Lock()
+				if s.inboundRuns[t.ID] == run {
+					delete(s.inboundRuns, t.ID)
+				}
+				s.mu.Unlock()
+			}()
+			rc.LocalStop = func() error {
+				s.mu.RLock()
+				defer s.mu.RUnlock()
+				return run.stop
+			}
+
 			acc, _ := protocol.NewJSONFrame(protocol.MsgFileAccept, offer.TransferID, protocol.FileAcceptMessage{TransferID: offer.TransferID, ResumeOffsets: resumeOffsets})
 			if err := sess.Send(acc); err != nil {
 				_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateInterrupted), t.TransferredBytes)
@@ -830,7 +995,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			go func() {
 				defer close(progressDone)
 				for p := range progressCh {
-					s.transferQueue.UpdateProgress(p)
+					s.forwardProgress(p)
 					if p.State == transfer.StateCompleted && p.SavedPath != "" {
 						if err := s.transferStore.MarkTransferFileCompleted(p.TransferID, p.FileID, p.SavedPath); err != nil {
 							select {
@@ -839,11 +1004,10 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 							}
 						}
 					}
-					s.emitEvent("transfer:progress", p)
 				}
 			}()
 
-			res, err := rc.ReceiveWithCompleted(ctx, sess.Conn(), &offer, resumeOffsets, completedPaths, progressCh)
+			res, err := rc.ReceiveWithCompleted(s.ctx, connection.IdleTimeoutReader(sess.Conn(), transferIdle), &offer, resumeOffsets, completedPaths, progressCh)
 			close(progressCh)
 			<-progressDone
 			select {
@@ -855,6 +1019,14 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			}
 
 			if err != nil {
+				if errors.Is(err, transfer.ErrTransferCancelled) {
+					_ = s.transferQueue.UpdateState(t.ID, transfer.StateCancelled, "")
+					if storeErr := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateCancelled), 0); storeErr != nil {
+						s.recordError("persist cancelled transfer: " + storeErr.Error())
+					}
+					s.emitEvent("transfer:cancelled", t)
+					return
+				}
 				if errors.Is(err, transfer.ErrTransferPaused) {
 					_ = s.transferQueue.UpdateState(t.ID, transfer.StatePaused, "")
 					if storeErr := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StatePaused), t.TransferredBytes); storeErr != nil {
@@ -892,7 +1064,10 @@ func (s *Service) AcceptTransfer(transferID string) error {
 	if !ok {
 		return fmt.Errorf("incoming transfer request %s not found", transferID)
 	}
-	req.decisionCh <- true
+	select {
+	case req.decisionCh <- true:
+	default: // already answered
+	}
 	return nil
 }
 
@@ -903,7 +1078,10 @@ func (s *Service) RejectTransfer(transferID string) error {
 	if !ok {
 		return fmt.Errorf("incoming transfer request %s not found", transferID)
 	}
-	req.decisionCh <- false
+	select {
+	case req.decisionCh <- false:
+	default: // already answered
+	}
 	return nil
 }
 
@@ -918,6 +1096,14 @@ func (s *Service) GetIncomingRequests() []*IncomingRequest {
 }
 
 func (s *Service) PauseTransfer(transferID string) error {
+	if s.stopInbound(transferID, transfer.ErrTransferPaused) {
+		return nil
+	}
+	if state, ok := s.transferQueue.State(transferID); !ok {
+		return fmt.Errorf("transfer %s not found", transferID)
+	} else if state != transfer.StateActive && state != transfer.StateQueued && state != transfer.StatePending {
+		return fmt.Errorf("transfer is %s and cannot be paused", state)
+	}
 	if err := s.transferQueue.Pause(transferID); err != nil {
 		return err
 	}
@@ -957,6 +1143,30 @@ func (s *Service) ResumeTransfer(transferID string) error {
 	job, hasJob := s.outboundJobs[transferID]
 	s.mu.Unlock()
 
+	if t, ok := s.transferQueue.Get(transferID); ok && t.Direction == "receive" {
+		state, _ := s.transferQueue.State(transferID) // locked read; t is updated concurrently
+		return s.requestSenderResume(t.ID, t.PeerID, t.PeerName, string(state))
+	} else if !ok {
+		// After an app restart the transfer exists only in the database.
+		if rec, err := s.transferStore.GetTransfer(transferID); err == nil && rec.Direction == "receive" {
+			name := rec.SenderID
+			if dev, err := s.deviceStore.GetDevice(rec.SenderID); err == nil && dev.DeviceName != "" {
+				name = dev.DeviceName
+			}
+			return s.requestSenderResume(rec.TransferID, rec.SenderID, name, rec.Status)
+		}
+	}
+	if state, ok := s.transferQueue.State(transferID); !ok {
+		return fmt.Errorf("transfer %s not found", transferID)
+	} else if state != transfer.StatePaused {
+		return fmt.Errorf("transfer is %s, not paused", state)
+	}
+	if hasJob {
+		// Refuse up front rather than send everything and fail at the final checksum.
+		if err := job.manifest.VerifySourcesUnchanged(); err != nil {
+			return err
+		}
+	}
 	if err := s.transferQueue.Resume(transferID); err != nil {
 		return err
 	}
@@ -982,7 +1192,7 @@ func (s *Service) RetryTransfer(transferID string) error {
 		if err != nil {
 			return err
 		}
-		if rec == nil || rec.Direction != "send" || (rec.Status != "failed" && rec.Status != "interrupted") {
+		if rec == nil || rec.Direction != "send" || (rec.Status != "failed" && rec.Status != "interrupted" && rec.Status != "paused") {
 			return fmt.Errorf("transfer %s is not an eligible outgoing retry", transferID)
 		}
 		peer, ok := s.discoveryEng.GetRegistry().Get(rec.ReceiverID)
@@ -998,7 +1208,7 @@ func (s *Service) RetryTransfer(transferID string) error {
 		}
 		id := s.securityMgr.GetIdentity()
 		manifest := &files.Manifest{TransferID: transferID, SenderID: id.DeviceID, SenderName: id.DisplayName, ProtocolVersion: protocol.ProtocolVersion, TotalSize: rec.TotalBytes, SourcePaths: make(map[uint32]string)}
-		t := &transfer.Transfer{ID: transferID, PeerID: peer.DeviceID, PeerName: peer.DeviceName, Direction: "send", TotalBytes: rec.TotalBytes, State: transfer.StateQueued, StartedAt: time.Now()}
+		t := &transfer.Transfer{ID: transferID, PeerID: peer.DeviceID, PeerName: peer.DeviceName, Direction: "send", TotalBytes: rec.TotalBytes, State: transfer.StatePreparing, StartedAt: time.Now()}
 		for i, f := range storedFiles {
 			info, err := os.Stat(f.SourcePath)
 			if err != nil || !info.Mode().IsRegular() {
@@ -1006,10 +1216,6 @@ func (s *Service) RetryTransfer(transferID string) error {
 			}
 			if info.Size() != f.FileSize {
 				return fmt.Errorf("retry source %q changed size; select it again", f.SourcePath)
-			}
-			sum, err := files.ComputeSHA256(f.SourcePath)
-			if err != nil || sum != f.SHA256 {
-				return fmt.Errorf("retry source %q changed; select it again", f.SourcePath)
 			}
 			fileID := f.FileID
 			if fileID == 0 {
@@ -1023,12 +1229,26 @@ func (s *Service) RetryTransfer(transferID string) error {
 			return err
 		}
 		job = &outboundJob{transfer: t, peer: *peer, manifest: manifest}
+		prepCtx, cancel := context.WithCancel(s.ctx)
 		s.mu.Lock()
 		s.outboundJobs[transferID] = job
+		s.activeCancels[transferID] = cancel
 		s.mu.Unlock()
-	} else if _, ok := s.transferQueue.Get(transferID); !ok {
-		if err := s.transferQueue.Add(job.transfer); err != nil {
+		// Re-hashing the sources can take minutes for big transfers; do it in the
+		// background so this call (and a receiver waiting for our answer) returns now.
+		go s.verifySourcesAndStart(prepCtx, cancel, t, *peer, manifest, storedFiles)
+		return nil
+	} else {
+		if st, _ := s.transferQueue.State(transferID); st == transfer.StatePreparing {
+			return fmt.Errorf("transfer is still being prepared")
+		}
+		if err := job.manifest.VerifySourcesUnchanged(); err != nil {
 			return err
+		}
+		if _, ok := s.transferQueue.Get(transferID); !ok {
+			if err := s.transferQueue.Add(job.transfer); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.transferQueue.UpdateState(transferID, transfer.StateQueued, ""); err != nil {
@@ -1042,8 +1262,20 @@ func (s *Service) RetryTransfer(transferID string) error {
 }
 
 func (s *Service) CancelTransfer(transferID string) error {
+	if s.stopInbound(transferID, transfer.ErrTransferCancelled) {
+		return nil
+	}
 	if err := s.transferQueue.Cancel(transferID); err != nil {
-		return err
+		// Not in memory (the app was restarted): cancel a saved, resumable receive here.
+		rec, derr := s.transferStore.GetTransfer(transferID)
+		if derr != nil || rec == nil || rec.Direction != "receive" || !resumableReceiveStatus(rec.Status) {
+			return err
+		}
+		if uerr := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); uerr != nil {
+			return fmt.Errorf("persist cancelled transfer: %w", uerr)
+		}
+		files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
+		return nil
 	}
 	s.mu.Lock()
 	delete(s.pausedIDs, transferID)
@@ -1061,6 +1293,8 @@ func (s *Service) CancelTransfer(transferID string) error {
 	if err := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); err != nil {
 		return fmt.Errorf("persist cancelled transfer: %w", err)
 	}
+	// A receive that is not running (paused, interrupted) still has partial files.
+	files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
 	if cancel != nil {
 		cancel()
 	}
@@ -1147,18 +1381,10 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 		return nil, network.ErrNoEthernetAdapter
 	}
 
-	targetIP := peer.Addresses[0]
-	for _, a := range peer.Addresses {
-		if network.IsIPv6LinkLocal(a) {
-			targetIP = a
-			break
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
 
-	sess, err := s.connMgr.Connect(ctx, targetIP, peer.Port, adapter.IPv6IfIndex)
+	sess, targetIP, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,13 +1403,16 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 		return nil, fmt.Errorf("peer presented no valid TLS certificate: %w", fpErr)
 	}
 
-	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code)
+	binding, err := sess.ChannelBinding()
 	if err != nil {
 		return nil, err
 	}
-	if res.PeerFingerprint != certFP {
-		_ = s.securityMgr.RevokeTrust(res.PeerID)
-		return nil, fmt.Errorf("peer identity mismatch with TLS certificate")
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sess.Conn().SetDeadline(deadline)
+	}
+	res, err := s.securityMgr.InitiatePairing(sess.Conn(), targetIP.String(), peerID, code, binding, certFP)
+	if err != nil {
+		return nil, err
 	}
 	_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
 	return res, nil
@@ -1208,7 +1437,31 @@ func (s *Service) GetSettings() (map[string]string, error) {
 	return all, nil
 }
 
+// validDeviceName trims and checks the name other computers will see.
+func validDeviceName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("device name cannot be empty")
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return "", fmt.Errorf("device name must be at most 64 characters")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("device name contains invalid characters")
+		}
+	}
+	return name, nil
+}
+
 func (s *Service) UpdateSetting(key, value string) error {
+	if key == "device_name" {
+		name, err := validDeviceName(value)
+		if err != nil {
+			return err
+		}
+		value = name
+	}
 	if err := s.settingsStore.Set(key, value); err != nil {
 		return err
 	}
@@ -1254,6 +1507,91 @@ func (s *Service) OpenReceiveFolder() error {
 	return nil
 }
 
+type receiverReply struct {
+	frame *protocol.Frame
+	err   error
+}
+
+// readReceiverReply returns the first frame from the receiver that affects the transfer.
+func readReceiverReply(sess *connection.Session) receiverReply {
+	for {
+		frame, err := sess.Receive()
+		if err != nil {
+			return receiverReply{err: err}
+		}
+		if frame.MsgType == protocol.MsgPing || frame.MsgType == protocol.MsgPong {
+			continue
+		}
+		return receiverReply{frame: frame}
+	}
+}
+
+// stoppedByReceiver records a pause or cancel requested by the other computer.
+func (s *Service) stoppedByReceiver(transferID string, runID uint64, state transfer.TransferState) {
+	s.mu.Lock()
+	if s.activeRunIDs[transferID] != runID {
+		s.mu.Unlock()
+		return
+	}
+	if state == transfer.StatePaused {
+		s.pausedIDs[transferID] = true
+		s.pausedRunIDs[transferID] = runID
+	} else {
+		delete(s.outboundJobs, transferID)
+	}
+	s.mu.Unlock()
+	_ = s.transferQueue.UpdateState(transferID, state, "")
+	if err := s.transferStore.UpdateTransferStatus(transferID, string(state), 0); err != nil {
+		s.recordError("persist transfer state: " + err.Error())
+	}
+	s.emitEvent("transfer:"+string(state), map[string]string{"transfer_id": transferID})
+}
+
+// stopInbound asks the sender of a streaming incoming transfer to pause or cancel.
+// It reports false if transferID is not such a transfer.
+func (s *Service) stopInbound(transferID string, reason error) bool {
+	s.mu.Lock()
+	run := s.inboundRuns[transferID]
+	if run != nil {
+		run.stop = reason
+	}
+	s.mu.Unlock()
+	if run == nil {
+		return false
+	}
+
+	msgType, state := protocol.MsgTransferPause, transfer.StatePaused
+	if errors.Is(reason, transfer.ErrTransferCancelled) {
+		msgType, state = protocol.MsgTransferCancel, transfer.StateCancelled
+	}
+	_ = s.transferQueue.UpdateState(transferID, state, "")
+	if err := s.transferStore.UpdateTransferStatus(transferID, string(state), 0); err != nil {
+		s.recordError("persist transfer state: " + err.Error())
+	}
+
+	// Sent in the background: a stalled sender must not block the UI call.
+	go func() {
+		frame, err := protocol.NewJSONFrame(msgType, transferID, protocol.TransferStatusMessage{TransferID: transferID, Status: string(state)})
+		if err != nil || run.session.Send(frame) != nil {
+			_ = run.session.Close()
+		}
+	}()
+	time.AfterFunc(stopGrace, func() { _ = run.session.Close() })
+	return true
+}
+
+// forwardProgress updates the queue and the UI without letting late progress undo a stop.
+func (s *Service) forwardProgress(p transfer.TransferProgress) {
+	s.transferQueue.UpdateProgress(p)
+	if state, ok := s.transferQueue.State(p.TransferID); ok {
+		switch state {
+		case transfer.StatePaused, transfer.StateCancelled, transfer.StateFailed:
+			return
+		}
+	}
+	s.emitEvent("transfer:progress", p)
+}
+
 func (s *Service) failTransfer(id, msg string) {
 	_ = s.transferQueue.UpdateState(id, transfer.StateFailed, msg)
 	_ = s.transferStore.FailTransfer(id, msg)
@@ -1286,6 +1624,14 @@ func (s *Service) notifyDesktop(title, body string) {
 }
 
 func (s *Service) emitEvent(name string, data any) {
+	// Events are serialised later on another goroutine; never hand out a live transfer.
+	if t, ok := data.(*transfer.Transfer); ok {
+		if cur, found := s.transferQueue.Get(t.ID); found {
+			data = cur
+		} else {
+			data = transfer.Snapshot(t)
+		}
+	}
 	if s.app != nil {
 		s.app.Event.Emit(name, data)
 	}
@@ -1310,7 +1656,7 @@ func (s *Service) handleOutboundInterruption(transferID string, runID uint64, er
 		_ = s.transferStore.UpdateTransferStatus(transferID, string(transfer.StatePaused), 0)
 		return
 	}
-	if t, ok := s.transferQueue.Get(transferID); ok && t.State == transfer.StateCancelled {
+	if state, ok := s.transferQueue.State(transferID); ok && state == transfer.StateCancelled {
 		return
 	}
 	msg := "transfer interrupted"
@@ -1405,4 +1751,308 @@ func trustedDeviceIDForFingerprint(peers []security.TrustedPeer, fingerprint str
 		}
 	}
 	return ""
+}
+
+// orderedAddresses puts IPv6 link-local addresses first (they are scoped to the
+// cable and never stale across networks) and keeps registry order otherwise.
+func orderedAddresses(addrs []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if network.IsIPv6LinkLocal(a) {
+			out = append(out, a)
+		}
+	}
+	for _, a := range addrs {
+		if !network.IsIPv6LinkLocal(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// connectToPeer tries each known address in turn so one stale address does not
+// make the peer unreachable. It returns the session and the address that worked.
+func (s *Service) connectToPeer(ctx context.Context, addrs []net.IP, port int, ifIndex uint32) (*connection.Session, net.IP, error) {
+	var lastErr error = fmt.Errorf("peer has no known address")
+	cands := orderedAddresses(addrs)
+	for i, ip := range cands {
+		attempt := ctx
+		cancel := func() {}
+		if i < len(cands)-1 {
+			attempt, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		sess, err := s.connMgr.Connect(attempt, ip, port, ifIndex)
+		cancel()
+		if err == nil {
+			return sess, ip, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, nil, lastErr
+}
+
+const resumeRequestTTL = 2 * time.Minute
+
+// consumeResumeRequest reports whether this side asked the sender to resume
+// transferID, so the resulting offer needs no second approval. One use only.
+func (s *Service) consumeResumeRequest(transferID, senderID string) bool {
+	s.mu.Lock()
+	at, ok := s.resumeRequests[transferID]
+	delete(s.resumeRequests, transferID)
+	s.mu.Unlock()
+	if !ok || time.Since(at) > resumeRequestTTL {
+		return false
+	}
+	prev, err := s.transferStore.GetTransfer(transferID)
+	return err == nil && prev.Direction == "receive" && prev.SenderID == senderID &&
+		resumableReceiveStatus(prev.Status)
+}
+
+// resumableReceiveStatus: states in which a received transfer can be restarted
+// at the receiver's request (paused by a person, or cut short by a failure).
+func resumableReceiveStatus(state string) bool {
+	switch transfer.TransferState(state) {
+	case transfer.StatePaused, transfer.StateInterrupted, transfer.StateFailed:
+		return true
+	}
+	return false
+}
+
+// requestSenderResume asks the sending computer to resume a transfer this side
+// paused. The sender re-offers it and consumeResumeRequest lets it through.
+func (s *Service) requestSenderResume(id, peerID, peerName, state string) error {
+	if !resumableReceiveStatus(state) {
+		return fmt.Errorf("transfer is %s, not paused", state)
+	}
+	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
+	if !ok || len(peer.Addresses) == 0 {
+		return fmt.Errorf("%s is not currently available", peerName)
+	}
+	adapter := s.networkMgr.GetSelectedAdapter()
+	if adapter == nil {
+		return network.ErrNoEthernetAdapter
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel()
+	sess, _, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	tlsCfg, err := s.securityMgr.GetTLSConfigForPeer(peer.DeviceID)
+	if err != nil {
+		return err
+	}
+	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
+		return fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sess.Conn().SetDeadline(deadline)
+	}
+	if err := s.exchangeHelloClient(sess); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.resumeRequests == nil {
+		s.resumeRequests = make(map[string]time.Time)
+	}
+	s.resumeRequests[id] = time.Now()
+	s.mu.Unlock()
+	fail := func(err error) error {
+		s.mu.Lock()
+		delete(s.resumeRequests, id)
+		s.mu.Unlock()
+		return err
+	}
+
+	req, err := protocol.NewJSONFrame(protocol.MsgTransferResume, id, protocol.TransferStatusMessage{TransferID: id})
+	if err != nil {
+		return fail(err)
+	}
+	if err := sess.Send(req); err != nil {
+		return fail(err)
+	}
+	resp, err := sess.Receive()
+	if err != nil {
+		return fail(fmt.Errorf("no answer from %s: %w", peerName, err))
+	}
+	if resp.MsgType != protocol.MsgTransferResume {
+		var msg protocol.TransferStatusMessage
+		_ = json.Unmarshal(resp.Payload, &msg)
+		reason := msg.ErrorMessage
+		if reason == "" {
+			reason = "the sender declined to resume"
+		}
+		return fail(errors.New(reason))
+	}
+	return nil
+}
+
+// handleResumeRequest runs on the sending computer when the receiver asks to
+// resume a transfer it paused. Only the authenticated receiver of that
+// transfer may ask, and only while the transfer is paused here.
+func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.Frame) {
+	reply := func(msgType uint8, msg string) {
+		var f *protocol.Frame
+		if msgType == protocol.MsgTransferResume {
+			f, _ = protocol.NewJSONFrame(msgType, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{Status: "resuming"})
+		} else {
+			f, _ = protocol.NewJSONFrame(msgType, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{ErrorMessage: msg})
+		}
+		if f != nil {
+			_ = sess.Send(f)
+		}
+	}
+	certFP, err := sess.PeerCertFingerprint()
+	if err != nil || !s.securityMgr.IsTrusted(certFP) {
+		reply(protocol.MsgFileReject, "peer is not paired or trusted")
+		return
+	}
+	peers, err := s.securityMgr.GetTrustedPeers()
+	if err != nil {
+		return
+	}
+	authID := trustedDeviceIDForFingerprint(peers, certFP)
+	var msg protocol.TransferStatusMessage
+	if authID == "" || json.Unmarshal(frame.Payload, &msg) != nil || msg.TransferID == "" {
+		reply(protocol.MsgFileReject, "invalid resume request")
+		return
+	}
+	var resumeErr error
+	if state, ok := s.transferQueue.State(msg.TransferID); ok {
+		t, _ := s.transferQueue.Get(msg.TransferID)
+		if t.Direction != "send" || t.PeerID != authID {
+			reply(protocol.MsgFileReject, "no such transfer to resume")
+			return
+		}
+		switch state {
+		case transfer.StatePaused:
+			resumeErr = s.ResumeTransfer(msg.TransferID)
+		case transfer.StateInterrupted, transfer.StateFailed:
+			resumeErr = s.RetryTransfer(msg.TransferID)
+		default:
+			reply(protocol.MsgFileReject, fmt.Sprintf("transfer is %s, not paused", state))
+			return
+		}
+	} else {
+		// This computer restarted since the transfer was paused: rebuild it from the database.
+		rec, err := s.transferStore.GetTransfer(msg.TransferID)
+		if err != nil || rec.Direction != "send" || rec.ReceiverID != authID {
+			reply(protocol.MsgFileReject, "no such transfer to resume")
+			return
+		}
+		resumeErr = s.RetryTransfer(msg.TransferID)
+	}
+	if resumeErr != nil {
+		reply(protocol.MsgFileReject, resumeErr.Error())
+		return
+	}
+	reply(protocol.MsgTransferResume, "")
+}
+
+func preparePercent(done, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return float64(done) / float64(total) * 100
+}
+
+// verifySourcesAndStart re-hashes the saved source files of a transfer rebuilt after a
+// restart, then queues it. Any changed file fails the transfer with a clear message
+// instead of sending data the receiver would reject at the final checksum.
+func (s *Service) verifySourcesAndStart(ctx context.Context, cancel context.CancelFunc, t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest, stored []storage.TransferFileRecord) {
+	release := func() {
+		s.mu.Lock()
+		delete(s.activeCancels, t.ID)
+		s.mu.Unlock()
+		cancel()
+	}
+	fail := func(msg string) {
+		release()
+		s.mu.Lock()
+		delete(s.outboundJobs, t.ID)
+		s.mu.Unlock()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, msg)
+		_ = s.transferStore.FailTransfer(t.ID, msg)
+		s.emitEvent("transfer:error", map[string]string{"transfer_id": t.ID, "error": msg})
+	}
+	var hashed int64
+	var lastEmit time.Time
+	for i, f := range stored {
+		sum, err := files.ComputeSHA256Ctx(ctx, f.SourcePath, func(n int) {
+			hashed += int64(n)
+			if time.Since(lastEmit) >= 200*time.Millisecond {
+				lastEmit = time.Now()
+				s.transferQueue.UpdateProgress(transfer.TransferProgress{TransferID: t.ID, BytesTransferred: hashed, TotalBytes: manifest.TotalSize})
+				s.emitEvent("transfer:progress", map[string]any{"transfer_id": t.ID, "state": string(transfer.StatePreparing), "bytes_transferred": hashed, "total_bytes": manifest.TotalSize, "percentage": preparePercent(hashed, manifest.TotalSize)})
+			}
+		})
+		if ctx.Err() != nil {
+			release()
+			return // cancelled: CancelTransfer already recorded it
+		}
+		if err != nil || sum != f.SHA256 {
+			fail(fmt.Sprintf("source %q changed since it was selected; select it again", f.SourcePath))
+			return
+		}
+		_ = i
+	}
+	if info := manifest.SourcePaths; info != nil {
+		manifest.Stamps = make(map[uint32]files.SourceStamp, len(manifest.Files))
+		for _, mf := range manifest.Files {
+			if st, err := os.Stat(manifest.SourcePaths[mf.FileID]); err == nil {
+				manifest.Stamps[mf.FileID] = files.SourceStamp{Size: st.Size(), ModTime: st.ModTime()}
+			}
+		}
+	}
+	t.State = transfer.StateQueued
+	if !s.transferQueue.Promote(t) {
+		release()
+		return
+	}
+	if err := s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateQueued), 0); err != nil {
+		release()
+		_ = s.transferQueue.UpdateState(t.ID, transfer.StateFailed, err.Error())
+		return
+	}
+	release()
+	s.emitEvent("transfer:updated", map[string]string{"transfer_id": t.ID})
+	s.executeOutboundTransfer(t, peer, manifest)
+}
+
+// bytesStillNeeded is the space the receive folder must have for an offer. Bytes
+// already received into partial files on the same volume are not needed again, so a
+// nearly finished resume is not refused on a nearly full disk.
+func (s *Service) bytesStillNeeded(offer *protocol.FileOfferMessage, recvDir string) int64 {
+	tmpDir := filepath.Join(s.dataDir, "tmp")
+	if !sameVolume(recvDir, tmpDir) {
+		return offer.TotalSize
+	}
+	w, err := files.NewSafeWriter(recvDir, tmpDir, nil)
+	if err != nil {
+		return offer.TotalSize
+	}
+	need := offer.TotalSize
+	for _, f := range offer.Files {
+		need -= w.PartialOffset(offer.TransferID, f.FileID, f.RelativePath, f.SizeBytes)
+	}
+	if need < 0 {
+		need = 0
+	}
+	return need
+}
+
+// sameVolume reports whether two paths are on the same drive (Windows) or, where drives
+// do not exist, assumes they are.
+func sameVolume(a, b string) bool {
+	va, errA := filepath.Abs(a)
+	vb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(filepath.VolumeName(va), filepath.VolumeName(vb))
 }

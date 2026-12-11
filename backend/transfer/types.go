@@ -8,9 +8,13 @@ import (
 // TransferState represents the lifecycle state of a file transfer.
 type TransferState string
 
-var ErrTransferPaused = errors.New("transfer paused")
+var (
+	ErrTransferPaused    = errors.New("transfer paused")
+	ErrTransferCancelled = errors.New("transfer cancelled")
+)
 
 const (
+	StatePreparing   TransferState = "preparing" // hashing the selection; in memory only
 	StatePending     TransferState = "pending"
 	StateQueued      TransferState = "queued"
 	StateActive      TransferState = "active"

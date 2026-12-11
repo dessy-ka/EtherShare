@@ -27,7 +27,16 @@ var (
 	ErrNoActiveCode     = errors.New("no active pairing code")
 )
 
-var pairingSalt = []byte("ethershare-spake2plus-v1")
+var pairingSalt = []byte("ethershare-spake2plus-v2")
+
+// boundPassword ties the pairing code to one TLS connection, so a device relaying the
+// exchange between two connections cannot make the confirmations match.
+func boundPassword(code string, channelBinding []byte) ([]byte, error) {
+	if len(channelBinding) == 0 {
+		return nil, errors.New("pairing requires a TLS channel binding")
+	}
+	return append([]byte(code), channelBinding...), nil
+}
 
 // PairingResult contains the outcome of a SPAKE2+ pairing exchange.
 type PairingResult struct {
@@ -107,6 +116,7 @@ type PairingService struct {
 	mu         sync.Mutex
 	activeCode string
 	expiresAt  time.Time
+	guesses    int // attempts answered for activeCode, from any address
 }
 
 // NewPairingService creates a new PairingService.
@@ -137,6 +147,7 @@ func (p *PairingService) GenerateCode(timeout time.Duration) (string, time.Time,
 	p.mu.Lock()
 	p.activeCode = code
 	p.expiresAt = exp
+	p.guesses = 0
 	p.mu.Unlock()
 
 	p.logger.Info("generated new pairing session", "expires_at", exp.Format(time.RFC3339))
@@ -157,8 +168,13 @@ type spakeWirePayload struct {
 }
 
 // InitiatePairing runs the client/initiator side of SPAKE2+ over rw using the user-entered 8-digit code.
-func (p *PairingService) InitiatePairing(rw io.ReadWriter, remoteKey string, peerID, code string) (*PairingResult, error) {
+func (p *PairingService) InitiatePairing(rw io.ReadWriter, remoteKey string, peerID, code string, channelBinding []byte) (*PairingResult, error) {
 	if err := p.limiter.Check(remoteKey); err != nil {
+		return nil, err
+	}
+
+	password, err := boundPassword(code, channelBinding)
+	if err != nil {
 		return nil, err
 	}
 
@@ -167,7 +183,7 @@ func (p *PairingService) InitiatePairing(rw io.ReadWriter, remoteKey string, pee
 		s,
 		[]byte(p.identity.DeviceID),
 		[]byte(peerID),
-		[]byte(code),
+		password,
 		pairingSalt,
 	)
 	if err != nil {
@@ -253,7 +269,7 @@ func (p *PairingService) InitiatePairing(rw io.ReadWriter, remoteKey string, pee
 }
 
 // AcceptPairing runs the server/responder side of SPAKE2+ against the currently active pairing code.
-func (p *PairingService) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame) (*PairingResult, error) {
+func (p *PairingService) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame, channelBinding []byte) (*PairingResult, error) {
 	if err := p.limiter.Check(remoteKey); err != nil {
 		return nil, err
 	}
@@ -280,12 +296,17 @@ func (p *PairingService) AcceptPairing(rw io.ReadWriter, remoteKey string, initi
 		return nil, ErrPairingFailed
 	}
 
+	password, err := boundPassword(code, channelBinding)
+	if err != nil {
+		return nil, err
+	}
+
 	s := spake2plus.P256Sha256HkdfHmac(spake2plus.Argon2(1, 32*1024, 1))
 	tmpClient, err := spake2plus.NewClient(
 		s,
 		[]byte(reqMsg.DeviceID),
 		[]byte(p.identity.DeviceID),
-		[]byte(code),
+		password,
 		pairingSalt,
 	)
 	if err != nil {
@@ -324,6 +345,17 @@ func (p *PairingService) AcceptPairing(rw io.ReadWriter, remoteKey string, initi
 	if err != nil {
 		return nil, err
 	}
+	// The reply lets the other side test its guess, so count it now: a client with a wrong
+	// code simply disconnects. The per-code limit also covers attackers changing address.
+	p.mu.Lock()
+	if p.activeCode != code || p.guesses >= MaxFailedAttempts {
+		p.mu.Unlock()
+		return nil, ErrNoActiveCode
+	}
+	p.guesses++
+	p.mu.Unlock()
+	p.limiter.RecordFailure(remoteKey) // undone by Reset on success
+
 	if err := protocol.WriteFrame(rw, respFrame); err != nil {
 		return nil, err
 	}
@@ -335,17 +367,14 @@ func (p *PairingService) AcceptPairing(rw io.ReadWriter, remoteKey string, initi
 	}
 	var confirmMsg protocol.PairMessage
 	if err := json.Unmarshal(confirmFrame.Payload, &confirmMsg); err != nil {
-		p.limiter.RecordFailure(remoteKey)
 		return nil, ErrPairingFailed
 	}
 	var confirmWire spakeWirePayload
 	if err := json.Unmarshal(confirmMsg.Payload, &confirmWire); err != nil {
-		p.limiter.RecordFailure(remoteKey)
 		return nil, ErrPairingFailed
 	}
 
 	if err := shared.Verify(confirmWire.Confirmation); err != nil {
-		p.limiter.RecordFailure(remoteKey)
 		return nil, ErrPairingFailed
 	}
 

@@ -33,9 +33,11 @@ export const TransferRow: React.FC<TransferRowProps> = ({
     transfer.direction === 'send'
       ? isActive
         ? `Sending to ${transfer.peer_name}`
-        : transfer.state === 'queued'
-          ? `Queued for ${transfer.peer_name}`
-          : `Sent to ${transfer.peer_name}`
+        : transfer.state === 'preparing'
+          ? `Preparing to send to ${transfer.peer_name}`
+          : transfer.state === 'queued'
+            ? `Queued for ${transfer.peer_name}`
+            : `Sent to ${transfer.peer_name}`
       : isActive
         ? `Receiving from ${transfer.peer_name}`
         : `From ${transfer.peer_name}`;
@@ -81,6 +83,10 @@ export const TransferRow: React.FC<TransferRowProps> = ({
           (isActive ||
             transfer.state === 'paused' ||
             transfer.state === 'queued' ||
+            transfer.state === 'preparing' ||
+            ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
+              transfer.direction === 'receive' &&
+              !!onResume) ||
             ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
               transfer.direction === 'send' &&
               !!onRetry)) && (
@@ -90,7 +96,10 @@ export const TransferRow: React.FC<TransferRowProps> = ({
                   <Pause size={14} aria-hidden="true" /> Pause
                 </button>
               )}
-              {transfer.state === 'paused' && onResume && (
+              {(transfer.state === 'paused' ||
+                ((transfer.state === 'failed' || transfer.state === 'interrupted') &&
+                  transfer.direction === 'receive')) &&
+                onResume && (
                 <button type="button" className="mini-btn" onClick={() => onResume(transfer.id)}>
                   <Play size={14} aria-hidden="true" /> Resume
                 </button>
@@ -102,7 +111,11 @@ export const TransferRow: React.FC<TransferRowProps> = ({
                     <RotateCcw size={14} aria-hidden="true" /> Retry
                   </button>
                 )}
-              {(isActive || transfer.state === 'paused' || transfer.state === 'queued') && onCancel && (
+              {(isActive ||
+                transfer.state === 'paused' ||
+                transfer.state === 'queued' ||
+                transfer.state === 'preparing') &&
+                onCancel && (
                 <button type="button" className="mini-btn" onClick={() => onCancel(transfer.id)}>
                   <X size={14} aria-hidden="true" /> Cancel
                 </button>
@@ -127,7 +140,9 @@ export const TransferRow: React.FC<TransferRowProps> = ({
                 : ''
           }`}
         >
-          {transfer.state.charAt(0).toUpperCase() + transfer.state.slice(1)}
+          {transfer.state === 'preparing'
+            ? `Preparing ${pct}%`
+            : transfer.state.charAt(0).toUpperCase() + transfer.state.slice(1)}
         </span>
       )}
     </div>

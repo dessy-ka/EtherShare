@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -45,6 +46,7 @@ type Session struct {
 	mu      sync.Mutex
 	writeMu sync.Mutex
 	readMu  sync.Mutex
+	onClose func()
 }
 
 // NewSession wraps an accepted or dialed net.Conn as a Session.
@@ -118,6 +120,37 @@ func (s *Session) PeerCertFingerprint() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ChannelBinding returns a value unique to this TLS connection that both ends can derive (RFC 9266 style).
+// Pairing mixes it into the password so the exchange cannot be relayed across two connections.
+func (s *Session) ChannelBinding() ([]byte, error) {
+	s.mu.Lock()
+	tc := s.tlsConn
+	s.mu.Unlock()
+	if tc == nil {
+		return nil, fmt.Errorf("session is not upgraded to TLS")
+	}
+	state := tc.ConnectionState()
+	return state.ExportKeyingMaterial("EXPORTER-ethershare-pairing", nil, 32)
+}
+
+type idleTimeoutReader struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (r idleTimeoutReader) Read(p []byte) (int, error) {
+	if err := r.conn.SetReadDeadline(time.Now().Add(r.timeout)); err != nil {
+		return 0, err
+	}
+	return r.conn.Read(p)
+}
+
+// IdleTimeoutReader reads from conn, failing only when no data arrives for timeout.
+// Unlike a deadline on the whole transfer, it does not limit how long a busy stream may run.
+func IdleTimeoutReader(conn net.Conn, timeout time.Duration) io.Reader {
+	return idleTimeoutReader{conn: conn, timeout: timeout}
+}
+
 // Send writes a protocol Frame safely to the session.
 func (s *Session) Send(frame *protocol.Frame) error {
 	s.writeMu.Lock()
@@ -177,12 +210,24 @@ func (s *Session) Close() error {
 	}
 	s.State = SessionClosed
 	c := s.conn
+	onClose := s.onClose
+	s.onClose = nil
 	s.mu.Unlock()
 
+	if onClose != nil {
+		onClose()
+	}
 	if c != nil {
 		return c.Close()
 	}
 	return nil
+}
+
+// SetOnClose registers a function called once when the session is closed.
+func (s *Session) SetOnClose(fn func()) {
+	s.mu.Lock()
+	s.onClose = fn
+	s.mu.Unlock()
 }
 
 // StartHeartbeat periodically sends PING frames to monitor connection health.

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -154,11 +155,18 @@ func (m *Manager) GeneratePairingCode(timeout time.Duration) (string, time.Time,
 	return m.pairing.GenerateCode(timeout)
 }
 
+// ErrPairingIdentityMismatch means the fingerprint claimed during pairing is not the
+// one in the peer's TLS certificate; nothing is pinned in that case.
+var ErrPairingIdentityMismatch = errors.New("pairing identity does not match TLS certificate")
+
 // InitiatePairing performs SPAKE2+ as the initiator and pins the peer on success.
-func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code string) (*PairingResult, error) {
-	res, err := m.pairing.InitiatePairing(rw, remoteKey, peerID, code)
+func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code string, channelBinding []byte, tlsFingerprint string) (*PairingResult, error) {
+	res, err := m.pairing.InitiatePairing(rw, remoteKey, peerID, code, channelBinding)
 	if err != nil {
 		return nil, err
+	}
+	if res.PeerFingerprint != tlsFingerprint {
+		return nil, ErrPairingIdentityMismatch
 	}
 	_ = m.AddTrustedPeer(TrustedPeer{
 		DeviceID:    res.PeerID,
@@ -170,10 +178,13 @@ func (m *Manager) InitiatePairing(rw io.ReadWriter, remoteKey, peerID, code stri
 }
 
 // AcceptPairing performs SPAKE2+ as the responder and pins the peer on success.
-func (m *Manager) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame) (*PairingResult, error) {
-	res, err := m.pairing.AcceptPairing(rw, remoteKey, initialFrame)
+func (m *Manager) AcceptPairing(rw io.ReadWriter, remoteKey string, initialFrame *protocol.Frame, channelBinding []byte, tlsFingerprint string) (*PairingResult, error) {
+	res, err := m.pairing.AcceptPairing(rw, remoteKey, initialFrame, channelBinding)
 	if err != nil {
 		return nil, err
+	}
+	if res.PeerFingerprint != tlsFingerprint {
+		return nil, ErrPairingIdentityMismatch
 	}
 	_ = m.AddTrustedPeer(TrustedPeer{
 		DeviceID:    res.PeerID,

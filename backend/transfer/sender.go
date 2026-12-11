@@ -171,6 +171,6 @@ func (s *Sender) send(ctx context.Context, writeFrame func(*protocol.Frame) erro
 	}
 
 	t.CompletedAt = time.Now()
-	t.State = StateCompleted
+	// State belongs to the Queue, which guards it; the receiver may be changing it right now.
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -22,6 +23,10 @@ type Receiver struct {
 	tempDir         string
 	overwritePolicy string
 	logger          *slog.Logger
+
+	// LocalStop, if set, reports why this side asked the sender to stop: ErrTransferPaused,
+	// ErrTransferCancelled, or nil. It is consulted when the stream ends early.
+	LocalStop func() error
 }
 
 // NewReceiver creates a Receiver for destDir and tempDir.
@@ -147,7 +152,7 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 			return fmt.Errorf("incomplete file: got %d of %d bytes", rf.written, rf.entry.SizeBytes)
 		}
 		actualHash := hex.EncodeToString(rf.hasher.Sum(nil))
-		if rf.entry.SHA256 != "" && actualHash != rf.entry.SHA256 {
+		if actualHash != rf.entry.SHA256 {
 			_ = rf.tempFile.Abort()
 			rf.tempFile = nil
 			return fmt.Errorf("SHA-256 checksum mismatch")
@@ -186,11 +191,22 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 
 		frame, err := protocol.ReadFrame(r)
 		if err != nil {
+			var stop error
+			if rc.LocalStop != nil {
+				stop = rc.LocalStop()
+			}
+			if errors.Is(stop, ErrTransferCancelled) {
+				cleanupAll()
+				return nil, ErrTransferCancelled
+			}
 			for _, rf := range fileMap {
 				if rf.tempFile != nil && !rf.finalized {
 					_ = rf.tempFile.Preserve()
 					rf.tempFile = nil
 				}
+			}
+			if stop != nil {
+				return nil, stop
 			}
 			return result, fmt.Errorf("read frame: %w", err)
 		}
@@ -263,7 +279,7 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 
 		case protocol.MsgTransferCancel:
 			cleanupAll()
-			return nil, fmt.Errorf("transfer cancelled by sender")
+			return nil, fmt.Errorf("%w by sender", ErrTransferCancelled)
 
 		case protocol.MsgTransferPause:
 			for _, rf := range fileMap {

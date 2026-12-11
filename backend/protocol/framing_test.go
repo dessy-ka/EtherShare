@@ -38,3 +38,19 @@ func TestReadFrameRejectsOversizedControlPayload(t *testing.T) {
 		t.Fatalf("ReadFrame error = %v, want ErrPayloadTooLarge", err)
 	}
 }
+
+func TestOnlyManifestFramesMayExceedControlLimit(t *testing.T) {
+	payload := make([]byte, MaxControlPayload+1)
+	for _, msgType := range []uint8{MsgFileOffer, MsgFileAccept} {
+		var buf bytes.Buffer
+		if err := WriteFrame(&buf, &Frame{MsgType: msgType, Payload: payload}); err != nil {
+			t.Fatalf("type 0x%x: %v", msgType, err)
+		}
+		if frame, err := ReadFrame(&buf); err != nil || len(frame.Payload) != len(payload) {
+			t.Fatalf("type 0x%x round trip: %v", msgType, err)
+		}
+	}
+	if err := WriteFrame(&bytes.Buffer{}, &Frame{MsgType: MsgHello, Payload: payload}); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("oversized HELLO: %v", err)
+	}
+}

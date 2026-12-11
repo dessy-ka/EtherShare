@@ -146,27 +146,27 @@ func (r *PeerRegistry) OnPeerChanged(handler func(event string, peer PeerEndpoin
 	r.handlers = append(r.handlers, handler)
 }
 
+// mergeIPs returns incoming addresses first (most recently announced), followed by
+// previously known ones not re-announced, so a changed address is tried first.
+// maxPeerAddresses bounds how many addresses are remembered per peer; the oldest (last)
+// are dropped first, so addresses from long-ago networks fall away on their own.
+const maxPeerAddresses = 8
+
 func mergeIPs(existing, incoming []net.IP) []net.IP {
 	out := make([]net.IP, 0, len(existing)+len(incoming))
 	seen := make(map[string]struct{})
-	for _, ip := range existing {
-		if ip == nil {
-			continue
-		}
-		k := ip.String()
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			out = append(out, ip)
-		}
-	}
-	for _, ip := range incoming {
-		if ip == nil {
-			continue
-		}
-		k := ip.String()
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			out = append(out, ip)
+	for _, list := range [][]net.IP{incoming, existing} {
+		for _, ip := range list {
+			if ip == nil {
+				continue
+			}
+			k := ip.String()
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				if len(out) < maxPeerAddresses {
+					out = append(out, ip)
+				}
+			}
 		}
 	}
 	return out
