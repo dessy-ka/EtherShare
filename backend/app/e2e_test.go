@@ -209,9 +209,7 @@ func TestReceiverPauseThenSenderResume(t *testing.T) {
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "both sides to pause", func() bool {
-		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
-	})
+	waitBothPaused(t, sender, receiver, id)
 	if err := sender.ResumeTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -236,9 +234,7 @@ func TestReceiverCanResumeItsOwnPause(t *testing.T) {
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "both sides to pause", func() bool {
-		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
-	})
+	waitBothPaused(t, sender, receiver, id)
 	// No accept() here: the receiver asked for this resume, so there is no second prompt.
 	if err := receiver.ResumeTransfer(id); err != nil {
 		t.Fatal(err)
@@ -305,9 +301,7 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "both sides to pause", func() bool {
-		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
-	})
+	waitBothPaused(t, sender, receiver, id)
 	if err := receiver.CancelTransfer(id); err != nil {
 		t.Fatal(err)
 	}
@@ -340,10 +334,25 @@ func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "both sides to pause", func() bool {
-		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
-	})
+	waitBothPaused(t, sender, receiver, id)
 	return sender, receiver, id, data
+}
+
+// waitBothPaused waits for both sides to settle as paused, and reports what each
+// side actually looked like if they never do.
+func waitBothPaused(t *testing.T, sender, receiver *Service, id string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for both sides to pause: receiver streaming=%v, sender=%q, receiver=%q",
+				streaming(receiver, id), status(sender, id), status(receiver, id))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // restart simulates closing and reopening the app: memory is lost, the database stays.
@@ -704,9 +713,7 @@ func pausedPairWithPath(t *testing.T) (sender, receiver *Service, id, path strin
 	if err := receiver.PauseTransfer(id); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "both sides to pause", func() bool {
-		return !streaming(receiver, id) && status(sender, id) == "paused" && status(receiver, id) == "paused"
-	})
+	waitBothPaused(t, sender, receiver, id)
 	return sender, receiver, id, path
 }
 
