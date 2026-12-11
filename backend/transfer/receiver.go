@@ -27,6 +27,11 @@ type Receiver struct {
 	// LocalStop, if set, reports why this side asked the sender to stop: ErrTransferPaused,
 	// ErrTransferCancelled, or nil. It is consulted when the stream ends early.
 	LocalStop func() error
+
+	// BeginFinish, if set, is called when the sender's final frame arrives. It returns the
+	// pause or cancel this side already asked for, which then wins over completing; if it
+	// returns nil, the transfer completes and can no longer be stopped.
+	BeginFinish func() error
 }
 
 // NewReceiver creates a Receiver for destDir and tempDir.
@@ -294,6 +299,21 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 			return nil, ErrTransferPaused
 
 		case protocol.MsgTransferComplete:
+			if rc.BeginFinish != nil {
+				if stop := rc.BeginFinish(); stop != nil {
+					if errors.Is(stop, ErrTransferCancelled) {
+						cleanupAll()
+						return nil, ErrTransferCancelled
+					}
+					for _, rf := range fileMap {
+						if rf.tempFile != nil && !rf.finalized {
+							_ = rf.tempFile.Preserve()
+							rf.tempFile = nil
+						}
+					}
+					return nil, stop
+				}
+			}
 			for _, rf := range fileMap {
 				if rf.finalized {
 					continue

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -108,6 +109,7 @@ func announce(from, to *Service) {
 func pairedServices(t *testing.T) (sender, receiver *Service) {
 	t.Helper()
 	sender, receiver = newTestService(t), newTestService(t)
+	receiver.wrapInbound = slowStream
 	announce(sender, receiver)
 	announce(receiver, sender)
 	code, err := receiver.GeneratePairingCode()
@@ -321,6 +323,25 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 }
 
 // pausedPair starts a transfer and pauses it from the receiver.
+// slowStream makes the incoming stream take a few seconds, however fast the machine is,
+// so a pause or cancel can land mid-transfer.
+func slowStream(r io.Reader) io.Reader { return &slowReader{r: r} }
+
+type slowReader struct {
+	r    io.Reader
+	seen int
+}
+
+func (s *slowReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	s.seen += n
+	if s.seen >= 4<<20 {
+		s.seen = 0
+		time.Sleep(100 * time.Millisecond)
+	}
+	return n, err
+}
+
 func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte) {
 	t.Helper()
 	sender, receiver = pairedServices(t)
@@ -830,4 +851,18 @@ func hasPartial(s *Service) bool {
 		}
 	}
 	return false
+}
+
+func TestPauseAndCancelAreRefusedOnceTheTransferIsFinishing(t *testing.T) {
+	s := newTestService(t)
+	s.inboundRuns["t1"] = &inboundRun{finishing: true}
+	if err := s.PauseTransfer("t1"); !errors.Is(err, errTransferFinishing) {
+		t.Fatalf("pause = %v, want errTransferFinishing", err)
+	}
+	if err := s.CancelTransfer("t1"); !errors.Is(err, errTransferFinishing) {
+		t.Fatalf("cancel = %v, want errTransferFinishing", err)
+	}
+	if s.inboundRuns["t1"].stop != nil {
+		t.Fatal("a finishing transfer must not be marked as stopped")
+	}
 }
