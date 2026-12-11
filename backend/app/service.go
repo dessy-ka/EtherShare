@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -107,7 +106,8 @@ type Service struct {
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
 	inboundRuns    map[string]*inboundRun
-	wrapInbound    func(io.Reader) io.Reader // tests only: slows the incoming stream
+	runDone        map[string]chan struct{} // closed when the latest outbound run of a transfer has fully ended
+	sendDelay      time.Duration            // tests only: pause this long after every 4 MiB sent
 	recentErrors   []string
 }
 
@@ -235,6 +235,7 @@ func NewService(logger *slog.Logger, sender DesktopNotificationSender) (*Service
 		pausedRunIDs:   make(map[string]uint64),
 		outboundJobs:   make(map[string]*outboundJob),
 		inboundRuns:    make(map[string]*inboundRun),
+		runDone:        make(map[string]chan struct{}),
 	}
 
 	return svc, nil
@@ -515,6 +516,30 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
 		return
 	}
+	// A paused run may still be winding down; two runs must never share a transfer.
+	done := make(chan struct{})
+	s.mu.Lock()
+	prev := s.runDone[t.ID]
+	s.runDone[t.ID] = done
+	s.mu.Unlock()
+	defer func() {
+		close(done)
+		s.mu.Lock()
+		if s.runDone[t.ID] == done {
+			delete(s.runDone, t.ID)
+		}
+		s.mu.Unlock()
+	}()
+	if prev != nil {
+		select {
+		case <-prev:
+		case <-s.ctx.Done():
+			return
+		}
+		if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
+			return
+		}
+	}
 	txCtx, cancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
 	s.runSequence++
@@ -657,7 +682,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	}()
 
 	sender := transfer.NewSender(s.settingsStore.GetChunkSize(), s.logger)
-	sendErr := sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
+	sendErr := sender.SendSession(txCtx, s.throttled(sess), t, acceptMsg.ResumeOffsets, progressCh)
 	close(progressCh)
 	<-progressDone
 
@@ -1022,7 +1047,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				}
 			}()
 
-			res, err := rc.ReceiveWithCompleted(s.ctx, s.inboundReader(sess), &offer, resumeOffsets, completedPaths, progressCh)
+			res, err := rc.ReceiveWithCompleted(s.ctx, connection.IdleTimeoutReader(sess.Conn(), transferIdle), &offer, resumeOffsets, completedPaths, progressCh)
 			close(progressCh)
 			<-progressDone
 			select {
@@ -1672,8 +1697,8 @@ func (s *Service) handleOutboundInterruption(transferID string, runID uint64, er
 		return // a newer retry or resume owns this transfer now
 	}
 	if pausedRun == runID {
-		_ = s.transferQueue.UpdateState(transferID, transfer.StatePaused, "")
-		_ = s.transferStore.UpdateTransferStatus(transferID, string(transfer.StatePaused), 0)
+		// The pause was recorded when it was requested. Writing it again here could undo a
+		// resume that has already happened while this run was still winding down.
 		return
 	}
 	if state, ok := s.transferQueue.State(transferID); ok && state == transfer.StateCancelled {
@@ -2077,10 +2102,26 @@ func sameVolume(a, b string) bool {
 	return strings.EqualFold(filepath.VolumeName(va), filepath.VolumeName(vb))
 }
 
-func (s *Service) inboundReader(sess *connection.Session) io.Reader {
-	var r io.Reader = connection.IdleTimeoutReader(sess.Conn(), transferIdle)
-	if s.wrapInbound != nil {
-		r = s.wrapInbound(r)
+// throttled wraps a session so tests can make transfers take a predictable time.
+func (s *Service) throttled(sess *connection.Session) interface{ Send(*protocol.Frame) error } {
+	if s.sendDelay <= 0 {
+		return sess
 	}
-	return r
+	return &slowSession{Session: sess, delay: s.sendDelay}
+}
+
+type slowSession struct {
+	*connection.Session
+	delay time.Duration
+	sent  int
+}
+
+func (w *slowSession) Send(f *protocol.Frame) error {
+	err := w.Session.Send(f)
+	w.sent += len(f.Payload)
+	if w.sent >= 4<<20 {
+		w.sent = 0
+		time.Sleep(w.delay)
+	}
+	return err
 }

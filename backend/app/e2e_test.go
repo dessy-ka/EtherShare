@@ -81,6 +81,7 @@ func newTestService(t *testing.T) *Service {
 		pausedRunIDs:   map[string]uint64{},
 		outboundJobs:   map[string]*outboundJob{},
 		inboundRuns:    map[string]*inboundRun{},
+		runDone:        map[string]chan struct{}{},
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if err := s.settingsStore.Set("receive_directory", filepath.Join(dir, "received")); err != nil {
@@ -109,7 +110,7 @@ func announce(from, to *Service) {
 func pairedServices(t *testing.T) (sender, receiver *Service) {
 	t.Helper()
 	sender, receiver = newTestService(t), newTestService(t)
-	receiver.wrapInbound = slowStream
+	sender.sendDelay = 100 * time.Millisecond // keeps transfers mid-flight however fast the machine is
 	announce(sender, receiver)
 	announce(receiver, sender)
 	code, err := receiver.GeneratePairingCode()
@@ -323,25 +324,6 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 }
 
 // pausedPair starts a transfer and pauses it from the receiver.
-// slowStream makes the incoming stream take a few seconds, however fast the machine is,
-// so a pause or cancel can land mid-transfer.
-func slowStream(r io.Reader) io.Reader { return &slowReader{r: r} }
-
-type slowReader struct {
-	r    io.Reader
-	seen int
-}
-
-func (s *slowReader) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	s.seen += n
-	if s.seen >= 4<<20 {
-		s.seen = 0
-		time.Sleep(100 * time.Millisecond)
-	}
-	return n, err
-}
-
 func pausedPair(t *testing.T) (sender, receiver *Service, id string, data []byte) {
 	t.Helper()
 	sender, receiver = pairedServices(t)

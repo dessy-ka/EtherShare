@@ -216,6 +216,24 @@ func (rc *Receiver) ReceiveWithCompleted(ctx context.Context, r io.Reader, offer
 			return result, fmt.Errorf("read frame: %w", err)
 		}
 
+		// Frames the sender had already queued keep arriving after we asked it to stop;
+		// honour our own pause or cancel now instead of finishing (and publishing) files.
+		if rc.LocalStop != nil {
+			if stop := rc.LocalStop(); stop != nil {
+				if errors.Is(stop, ErrTransferCancelled) {
+					cleanupAll()
+					return nil, ErrTransferCancelled
+				}
+				for _, rf := range fileMap {
+					if rf.tempFile != nil && !rf.finalized {
+						_ = rf.tempFile.Preserve()
+						rf.tempFile = nil
+					}
+				}
+				return nil, stop
+			}
+		}
+
 		switch frame.MsgType {
 		case protocol.MsgTransferStart:
 			continue
