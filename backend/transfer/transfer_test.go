@@ -310,3 +310,12 @@ func TestReceiverRetrySkipsAlreadyPublishedFile(t *testing.T) {
 		t.Fatalf("retry wrote a duplicate file to destination: err=%v", err)
 	}
 }
+
+func TestPerFileCompletionDoesNotCompleteTheTransfer(t *testing.T) {
+	q := NewQueue(2, nil)
+	q.Add(&Transfer{ID: "t1", Direction: "receive", State: StateActive})
+	q.UpdateProgress(TransferProgress{TransferID: "t1", BytesTransferred: 10, State: StateCompleted})
+	if st, _ := q.State("t1"); st != StateActive {
+		t.Fatalf("state = %s after one file finished, want active", st)
+	}
+}

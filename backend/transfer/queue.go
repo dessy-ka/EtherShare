@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 )
 
 // Queue manages active, queued, paused, completed, and failed transfers with bounded concurrency.
@@ -41,7 +42,7 @@ func (q *Queue) Add(t *Transfer) error {
 	if _, exists := q.transfers[t.ID]; exists {
 		return fmt.Errorf("transfer %s already exists", t.ID)
 	}
-	q.transfers[t.ID] = t
+	q.transfers[t.ID] = clone(t)
 	q.order = append(q.order, t.ID)
 	return nil
 }
@@ -56,7 +57,7 @@ func (q *Queue) Upsert(t *Transfer) error {
 	if _, exists := q.transfers[t.ID]; !exists {
 		q.order = append(q.order, t.ID)
 	}
-	q.transfers[t.ID] = t
+	q.transfers[t.ID] = clone(t)
 	return nil
 }
 
@@ -65,7 +66,10 @@ func (q *Queue) Get(id string) (*Transfer, bool) {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	t, ok := q.transfers[id]
-	return t, ok
+	if !ok {
+		return nil, false
+	}
+	return clone(t), true
 }
 
 // State returns a transfer's current state, read under the queue lock.
@@ -86,7 +90,7 @@ func (q *Queue) GetAll() []*Transfer {
 	out := make([]*Transfer, 0, len(q.order))
 	for i := len(q.order) - 1; i >= 0; i-- {
 		if t, ok := q.transfers[q.order[i]]; ok {
-			out = append(out, t)
+			out = append(out, clone(t))
 		}
 	}
 	return out
@@ -100,7 +104,7 @@ func (q *Queue) GetActive() []*Transfer {
 	for i := len(q.order) - 1; i >= 0; i-- {
 		if t, ok := q.transfers[q.order[i]]; ok {
 			if t.State == StateActive || t.State == StateQueued {
-				out = append(out, t)
+				out = append(out, clone(t))
 			}
 		}
 	}
@@ -130,6 +134,9 @@ func (q *Queue) UpdateState(id string, state TransferState, errMsg string) error
 	}
 	t.State = state
 	t.ErrorMessage = errMsg
+	if state == StateCompleted && t.CompletedAt.IsZero() {
+		t.CompletedAt = time.Now()
+	}
 	return nil
 }
 
@@ -149,7 +156,9 @@ func (q *Queue) UpdateProgress(p TransferProgress) {
 	t.SpeedBps = p.SpeedBps
 	t.ETASeconds = p.ETASeconds
 	t.Percentage = p.Percentage
-	if p.State != "" {
+	// A per-file StateCompleted means one file was published, not that the transfer is done;
+	// the transfer is completed explicitly once the whole offer has finished.
+	if p.State != "" && p.State != StateCompleted {
 		t.State = p.State
 	}
 }
@@ -167,4 +176,21 @@ func (q *Queue) Resume(id string) error {
 // Cancel marks a transfer cancelled.
 func (q *Queue) Cancel(id string) error {
 	return q.UpdateState(id, StateCancelled, "")
+}
+
+// clone returns a copy that shares no mutable state with t. The queue stores and hands
+// out copies only, so callers can serialise or inspect a transfer without holding the
+// queue lock while progress updates keep arriving.
+func clone(t *Transfer) *Transfer {
+	c := *t
+	c.Files = append([]TransferFile(nil), t.Files...)
+	return &c
+}
+
+// Snapshot returns a copy of t that is safe to hand to another goroutine.
+func Snapshot(t *Transfer) *Transfer {
+	if t == nil {
+		return nil
+	}
+	return clone(t)
 }

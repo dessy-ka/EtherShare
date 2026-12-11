@@ -5,6 +5,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -529,5 +530,34 @@ func TestSenderCancelStopsBothSidesAndRemovesPartials(t *testing.T) {
 		if got := status(s, id); got != "cancelled" {
 			t.Fatalf("status changed to %q", got)
 		}
+	}
+}
+
+// The UI polls the transfer list while progress is being written; what it receives is
+// serialised outside any lock, so it must be a snapshot, not the live objects.
+func TestTransferListIsSafeToReadWhileStreaming(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for status(receiver, id) != "completed" || status(sender, id) != "completed" {
+			for _, s := range []*Service{sender, receiver} {
+				if _, err := json.Marshal(s.GetActiveTransfers()); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("transfer did not complete")
 	}
 }

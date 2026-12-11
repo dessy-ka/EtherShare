@@ -443,7 +443,7 @@ func (s *Service) SendFiles(peerID string, paths []string) (string, error) {
 }
 
 func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.PeerEndpoint, manifest *files.Manifest) {
-	if queued, ok := s.transferQueue.Get(t.ID); ok && queued.State == transfer.StatePaused {
+	if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
 		return
 	}
 	txCtx, cancel := context.WithCancel(s.ctx)
@@ -1480,6 +1480,14 @@ func (s *Service) notifyDesktop(title, body string) {
 }
 
 func (s *Service) emitEvent(name string, data any) {
+	// Events are serialised later on another goroutine; never hand out a live transfer.
+	if t, ok := data.(*transfer.Transfer); ok {
+		if cur, found := s.transferQueue.Get(t.ID); found {
+			data = cur
+		} else {
+			data = transfer.Snapshot(t)
+		}
+	}
 	if s.app != nil {
 		s.app.Event.Emit(name, data)
 	}
@@ -1504,7 +1512,7 @@ func (s *Service) handleOutboundInterruption(transferID string, runID uint64, er
 		_ = s.transferStore.UpdateTransferStatus(transferID, string(transfer.StatePaused), 0)
 		return
 	}
-	if t, ok := s.transferQueue.Get(transferID); ok && t.State == transfer.StateCancelled {
+	if state, ok := s.transferQueue.State(transferID); ok && state == transfer.StateCancelled {
 		return
 	}
 	msg := "transfer interrupted"

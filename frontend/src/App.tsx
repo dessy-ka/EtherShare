@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Toaster, ToastBar, toast } from 'react-hot-toast';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { PairingDialog } from './components/PairingDialog';
@@ -46,6 +46,27 @@ export const App: React.FC = () => {
     toast(msg, { duration: 3000 });
   }, []);
 
+  // Pause/resume/cancel: always show a refusal and always re-read the list, so a row never
+  // keeps showing buttons for a state the backend has already left.
+  const runTransferAction = useCallback(
+    async (action: () => Promise<unknown>) => {
+      try {
+        await action();
+      } catch (e) {
+        showToast(String(e));
+      }
+      try {
+        setTransfers((await bridge.getActiveTransfers()) || []);
+      } catch {
+        // ignore when running outside Wails
+      }
+    },
+    [showToast]
+  );
+  const pauseTransfer = (id: string) => runTransferAction(() => bridge.pauseTransfer(id));
+  const resumeTransfer = (id: string) => runTransferAction(() => bridge.resumeTransfer(id));
+  const cancelTransfer = (id: string) => runTransferAction(() => bridge.cancelTransfer(id));
+
   // Classic light/dark appearance and the custom palette are separate theme systems.
   useEffect(() => {
     const root = document.documentElement;
@@ -71,6 +92,11 @@ export const App: React.FC = () => {
     return () => systemPreference.removeEventListener('change', applyTheme);
   }, [appearance, colorTheme, themeMode]);
 
+  const selectedPeerRef = useRef(selectedPeerID);
+  selectedPeerRef.current = selectedPeerID;
+  const pairingPeerRef = useRef<PeerEndpoint | null>(null);
+  pairingPeerRef.current = pairingPeer;
+
   const refreshAll = useCallback(async () => {
     try {
       const [ns, p, tr, reqs, td, cfg] = await Promise.all([
@@ -83,7 +109,7 @@ export const App: React.FC = () => {
       ]);
       setNetworkStatus(ns);
       setPeers(p || []);
-      if (!selectedPeerID && p && p.length > 0) {
+      if (!selectedPeerRef.current && p && p.length > 0) {
         setSelectedPeerID(p[0].device_id);
       }
       setTransfers(tr || []);
@@ -106,7 +132,7 @@ export const App: React.FC = () => {
     } catch {
       // ignore when running outside Wails
     }
-  }, [selectedPeerID]);
+  }, []);
 
   useEffect(() => {
     refreshAll();
@@ -133,7 +159,8 @@ export const App: React.FC = () => {
                   speed_bps: p.speed_bps,
                   eta_seconds: p.eta_seconds,
                   percentage: p.percentage,
-                  state: p.state,
+                  // A finished file is not a finished transfer.
+                  state: p.state === 'completed' ? t.state : p.state,
                 }
               : t
           )
@@ -160,8 +187,18 @@ export const App: React.FC = () => {
           }
         });
       }),
-      bridge.on('transfer:error', () => {
+      bridge.on('transfer:error', (raw) => {
+        const msg = (raw as { error?: string } | undefined)?.error;
+        if (msg) toast(`Transfer failed: ${msg}`, { duration: 5000 });
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
+      }),
+      bridge.on('peer:paired', (raw) => {
+        const paired = raw as { peer_id?: string } | undefined;
+        if (paired?.peer_id && pairingPeerRef.current?.device_id === paired.peer_id) {
+          setPairingPeer(null);
+        }
+        bridge.getPeers().then((p) => setPeers(p || []));
+        bridge.getTrustedDevices().then((d) => setTrustedDevices(d || []));
       }),
       bridge.on('transfer:paused', () => {
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
@@ -291,9 +328,9 @@ export const App: React.FC = () => {
             sending={sending}
             activeTransfers={transfers}
             onViewAllTransfers={() => setPage('transfers')}
-            onPause={(id) => bridge.pauseTransfer(id)}
-            onResume={(id) => bridge.resumeTransfer(id)}
-            onCancel={(id) => bridge.cancelTransfer(id)}
+            onPause={pauseTransfer}
+            onResume={resumeTransfer}
+            onCancel={cancelTransfer}
           />
         )}
 
@@ -301,8 +338,8 @@ export const App: React.FC = () => {
           <AllTransfers
             transfers={transfers}
             onBack={() => setPage('send')}
-            onPause={(id) => bridge.pauseTransfer(id)}
-            onResume={(id) => bridge.resumeTransfer(id)}
+            onPause={pauseTransfer}
+            onResume={resumeTransfer}
             onRetry={async (id) => {
               try {
                 await bridge.retryTransfer(id);
@@ -313,7 +350,7 @@ export const App: React.FC = () => {
                 showToast(String(e));
               }
             }}
-            onCancel={(id) => bridge.cancelTransfer(id)}
+            onCancel={cancelTransfer}
           />
         )}
 
@@ -330,19 +367,29 @@ export const App: React.FC = () => {
             }
             onChangeFolder={handleChangeReceiveDir}
             onAccept={async (id) => {
-              await bridge.acceptTransfer(id);
-              setIncomingReqs((prev) => prev.filter((r) => r.transfer_id !== id));
-              showToast('Transfer accepted.');
+              try {
+                await bridge.acceptTransfer(id);
+                showToast('Transfer accepted.');
+              } catch (e) {
+                showToast(String(e));
+              }
+              // Either way the request is settled or gone; re-read instead of guessing.
+              setIncomingReqs((await bridge.getIncomingRequests().catch(() => null)) || []);
             }}
             onDecline={async (id) => {
-              await bridge.rejectTransfer(id);
-              setIncomingReqs((prev) => prev.filter((r) => r.transfer_id !== id));
-              showToast('Transfer declined.');
+              try {
+                await bridge.rejectTransfer(id);
+                showToast('Transfer declined.');
+              } catch (e) {
+                showToast(String(e));
+              }
+              setIncomingReqs((await bridge.getIncomingRequests().catch(() => null)) || []);
             }}
             activeTransfers={transfers}
             onViewReceivedFiles={() => setPage('received')}
-            onPause={(id) => bridge.pauseTransfer(id)}
-            onCancel={(id) => bridge.cancelTransfer(id)}
+            onPause={pauseTransfer}
+            onResume={resumeTransfer}
+            onCancel={cancelTransfer}
           />
         )}
 
@@ -363,9 +410,13 @@ export const App: React.FC = () => {
             onUpdateSetting={handleUpdateSetting}
             onChangeReceiveDir={handleChangeReceiveDir}
             onRevokeTrust={async (id) => {
-              await bridge.revokeTrust(id);
-              setTrustedDevices((prev) => prev.filter((d) => d.device_id !== id));
-              showToast('Device trust removed.');
+              try {
+                await bridge.revokeTrust(id);
+                setTrustedDevices((prev) => prev.filter((d) => d.device_id !== id));
+                showToast('Device trust removed.');
+              } catch (e) {
+                showToast(String(e));
+              }
             }}
             appearance={appearance}
             onChangeAppearance={handleChangeAppearance}
@@ -377,6 +428,7 @@ export const App: React.FC = () => {
       </main>
 
       <PairingDialog
+        key={pairingPeer?.device_id ?? 'none'}
         peer={pairingPeer}
         onClose={() => setPairingPeer(null)}
         onPaired={(name) => {

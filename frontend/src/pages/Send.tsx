@@ -80,7 +80,9 @@ export const Send: React.FC<SendProps> = ({
 
   const totalSize = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
   const outgoingActive = activeTransfers.filter(
-    (t) => t.direction === 'send' && (t.state === 'active' || t.state === 'queued')
+    (t) =>
+      t.direction === 'send' &&
+      (t.state === 'active' || t.state === 'queued' || t.state === 'paused')
   );
   const deviceEmptyCopy = (() => {
     switch (networkStatus?.status) {

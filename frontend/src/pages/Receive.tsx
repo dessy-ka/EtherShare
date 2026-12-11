@@ -16,6 +16,7 @@ interface ReceiveProps {
   activeTransfers: Transfer[];
   onViewReceivedFiles: () => void;
   onPause: (id: string) => void;
+  onResume: (id: string) => void;
   onCancel: (id: string) => void;
 }
 
@@ -30,10 +31,13 @@ export const Receive: React.FC<ReceiveProps> = ({
   activeTransfers,
   onViewReceivedFiles,
   onPause,
+  onResume,
   onCancel,
 }) => {
   const incomingActive = activeTransfers.filter(
-    (t) => t.direction === 'receive' && (t.state === 'active' || t.state === 'queued')
+    (t) =>
+      t.direction === 'receive' &&
+      (t.state === 'active' || t.state === 'queued' || t.state === 'paused')
   );
 
   return (
@@ -147,6 +151,7 @@ export const Receive: React.FC<ReceiveProps> = ({
               key={t.id}
               transfer={t}
               onPause={onPause}
+              onResume={onResume}
               onCancel={onCancel}
             />
           ))
