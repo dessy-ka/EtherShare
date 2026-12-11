@@ -851,9 +851,12 @@ func TestCancelInterruptedReceiveAfterRestart(t *testing.T) {
 // hasPartial reports whether the receiver already has bytes in a partial file, so tests
 // that pause or cancel do so mid-file rather than before any data arrived.
 func hasPartial(s *Service) bool {
-	entries, _ := os.ReadDir(filepath.Join(s.dataDir, "tmp"))
+	dir := filepath.Join(s.dataDir, "tmp")
+	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.Size() > 0 {
+		// os.Stat, not DirEntry.Info: on Windows a directory listing reports 0 bytes for a
+		// file that is still open for writing.
+		if info, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && info.Size() > 0 {
 			return true
 		}
 	}
