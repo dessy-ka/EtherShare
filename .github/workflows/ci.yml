@@ -2,7 +2,7 @@ name: EtherShare CI
 
 on:
   push:
-    branches: [main, develop, adjustments]
+    branches: [main, develop]
   pull_request:
     branches: [main]
 
