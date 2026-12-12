@@ -1534,7 +1534,7 @@ func (s *Service) GetDiagnostics() DiagnosticInfo {
 		FirewallRules:   winplatform.CheckFirewallRules(),
 		RecentErrors:    errs,
 		ProtocolVersion: protocol.ProtocolVersion,
-		AppVersion:      "1.0.0",
+		AppVersion:      "1.0.1",
 	}
 }
 
