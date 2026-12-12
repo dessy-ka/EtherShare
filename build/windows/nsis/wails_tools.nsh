@@ -1,38 +1,3 @@
-shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
-env:
-  PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
-##[endgroup]
-Taskfile.yml
-icon.ico
-info.json
-wails.exe.manifest
-task: [common:update:build-assets] wails3 update build-assets -name "ethershare" -binaryname "ethershare" -config config.yml -dir .
-Successfully updated build assets in D:\a\EtherShare\EtherShare\build
-[92m[0m
-[92mNeed documentation? Run: [0m[94m]8;;https://v3.wails.io/getting-started/your-first-app/\[4mwails3 docs[0m[94m]8;;\[0m
-[31;107m[31;107m ♥  [0m[0m [92m[92mIf Wails is useful to you or your company, please consider sponsoring the project: [94m]8;;https://github.com/sponsors/leaanthony\[4mwails3 sponsor[0m[92m[94m]8;;\[0m[92m[0m[0m
---- after
-build/Taskfile.yml
-build/appicon.icon/Assets/wails_icon_vector.svg
-build/appicon.icon/icon.json
-build/appicon.png
-build/config.yml
-build/darwin/Info.dev.plist
-build/darwin/Info.plist
-build/darwin/icons.icns
-build/ios/Assets.xcassets
-build/ios/Info.dev.plist
-build/ios/Info.plist
-build/ios/LaunchScreen.storyboard
-build/ios/entitlements.plist
-build/ios/project.pbxproj
-build/linux/desktop
-build/linux/nfpm/nfpm.yaml
-build/windows/Taskfile.yml
-build/windows/icon.ico
-build/windows/info.json
-build/windows/nsis/wails_tools.nsh
-build/windows/wails.exe.manifest
 # DO NOT EDIT - Generated automatically by `wails build`
 
 !include "x64.nsh"
