@@ -2,7 +2,7 @@ name: Installer test (temporary)
 on:
   push:
     branches: [release-workflow]
-    paths: ['.github/workflows/installer-test.yml']
+    paths: ['.github/workflows/installer-test.yml', 'build/windows/nsis/**']
 jobs:
   installer:
     runs-on: windows-latest
@@ -22,6 +22,7 @@ jobs:
           ls build/windows
           wails3 task common:update:build-assets
           echo "--- after"; find build -type f -not -path '*/node_modules/*' | sort
+          echo "=====NSH====="; cat build/windows/nsis/wails_tools.nsh; echo "=====ENDNSH====="
       - run: choco install nsis -y --no-progress
       - name: Package
         shell: bash
