@@ -106,6 +106,8 @@ type Service struct {
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
 	inboundRuns    map[string]*inboundRun
+	runDone        map[string]chan struct{} // closed when the latest outbound run of a transfer has fully ended
+	sendDelay      time.Duration            // tests only: pause this long after every 4 MiB sent
 	recentErrors   []string
 }
 
@@ -113,7 +115,12 @@ type Service struct {
 type inboundRun struct {
 	session *connection.Session
 	stop    error // set when this side asks the sender to pause or cancel; guarded by Service.mu
+	// finishing is set once the sender's final frame is being processed: from then on the
+	// transfer completes and can no longer be paused or cancelled. Guarded by Service.mu.
+	finishing bool
 }
+
+var errTransferFinishing = errors.New("the transfer is finishing and can no longer be paused or cancelled")
 
 const (
 	handshakeTimeout = 30 * time.Second // silence allowed before an offer or during pairing
@@ -228,6 +235,7 @@ func NewService(logger *slog.Logger, sender DesktopNotificationSender) (*Service
 		pausedRunIDs:   make(map[string]uint64),
 		outboundJobs:   make(map[string]*outboundJob),
 		inboundRuns:    make(map[string]*inboundRun),
+		runDone:        make(map[string]chan struct{}),
 	}
 
 	return svc, nil
@@ -508,6 +516,30 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
 		return
 	}
+	// A paused run may still be winding down; two runs must never share a transfer.
+	done := make(chan struct{})
+	s.mu.Lock()
+	prev := s.runDone[t.ID]
+	s.runDone[t.ID] = done
+	s.mu.Unlock()
+	defer func() {
+		close(done)
+		s.mu.Lock()
+		if s.runDone[t.ID] == done {
+			delete(s.runDone, t.ID)
+		}
+		s.mu.Unlock()
+	}()
+	if prev != nil {
+		select {
+		case <-prev:
+		case <-s.ctx.Done():
+			return
+		}
+		if state, ok := s.transferQueue.State(t.ID); ok && state == transfer.StatePaused {
+			return
+		}
+	}
 	txCtx, cancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
 	s.runSequence++
@@ -650,7 +682,7 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 	}()
 
 	sender := transfer.NewSender(s.settingsStore.GetChunkSize(), s.logger)
-	sendErr := sender.SendSession(txCtx, sess, t, acceptMsg.ResumeOffsets, progressCh)
+	sendErr := sender.SendSession(txCtx, s.throttled(sess), t, acceptMsg.ResumeOffsets, progressCh)
 	close(progressCh)
 	<-progressDone
 
@@ -981,6 +1013,14 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				defer s.mu.RUnlock()
 				return run.stop
 			}
+			rc.BeginFinish = func() error {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if run.stop == nil {
+					run.finishing = true
+				}
+				return run.stop
+			}
 
 			acc, _ := protocol.NewJSONFrame(protocol.MsgFileAccept, offer.TransferID, protocol.FileAcceptMessage{TransferID: offer.TransferID, ResumeOffsets: resumeOffsets})
 			if err := sess.Send(acc); err != nil {
@@ -1096,8 +1136,8 @@ func (s *Service) GetIncomingRequests() []*IncomingRequest {
 }
 
 func (s *Service) PauseTransfer(transferID string) error {
-	if s.stopInbound(transferID, transfer.ErrTransferPaused) {
-		return nil
+	if found, err := s.stopInbound(transferID, transfer.ErrTransferPaused); found {
+		return err
 	}
 	if state, ok := s.transferQueue.State(transferID); !ok {
 		return fmt.Errorf("transfer %s not found", transferID)
@@ -1262,8 +1302,8 @@ func (s *Service) RetryTransfer(transferID string) error {
 }
 
 func (s *Service) CancelTransfer(transferID string) error {
-	if s.stopInbound(transferID, transfer.ErrTransferCancelled) {
-		return nil
+	if found, err := s.stopInbound(transferID, transfer.ErrTransferCancelled); found {
+		return err
 	}
 	if err := s.transferQueue.Cancel(transferID); err != nil {
 		// Not in memory (the app was restarted): cancel a saved, resumable receive here.
@@ -1548,16 +1588,21 @@ func (s *Service) stoppedByReceiver(transferID string, runID uint64, state trans
 }
 
 // stopInbound asks the sender of a streaming incoming transfer to pause or cancel.
-// It reports false if transferID is not such a transfer.
-func (s *Service) stopInbound(transferID string, reason error) bool {
+// found is false if transferID is not such a transfer. If the transfer is already
+// finishing, nothing is stopped and an error says so.
+func (s *Service) stopInbound(transferID string, reason error) (found bool, err error) {
 	s.mu.Lock()
 	run := s.inboundRuns[transferID]
 	if run != nil {
+		if run.finishing {
+			s.mu.Unlock()
+			return true, errTransferFinishing
+		}
 		run.stop = reason
 	}
 	s.mu.Unlock()
 	if run == nil {
-		return false
+		return false, nil
 	}
 
 	msgType, state := protocol.MsgTransferPause, transfer.StatePaused
@@ -1577,7 +1622,7 @@ func (s *Service) stopInbound(transferID string, reason error) bool {
 		}
 	}()
 	time.AfterFunc(stopGrace, func() { _ = run.session.Close() })
-	return true
+	return true, nil
 }
 
 // forwardProgress updates the queue and the UI without letting late progress undo a stop.
@@ -1652,8 +1697,8 @@ func (s *Service) handleOutboundInterruption(transferID string, runID uint64, er
 		return // a newer retry or resume owns this transfer now
 	}
 	if pausedRun == runID {
-		_ = s.transferQueue.UpdateState(transferID, transfer.StatePaused, "")
-		_ = s.transferStore.UpdateTransferStatus(transferID, string(transfer.StatePaused), 0)
+		// The pause was recorded when it was requested. Writing it again here could undo a
+		// resume that has already happened while this run was still winding down.
 		return
 	}
 	if state, ok := s.transferQueue.State(transferID); ok && state == transfer.StateCancelled {
@@ -2055,4 +2100,28 @@ func sameVolume(a, b string) bool {
 		return false
 	}
 	return strings.EqualFold(filepath.VolumeName(va), filepath.VolumeName(vb))
+}
+
+// throttled wraps a session so tests can make transfers take a predictable time.
+func (s *Service) throttled(sess *connection.Session) interface{ Send(*protocol.Frame) error } {
+	if s.sendDelay <= 0 {
+		return sess
+	}
+	return &slowSession{Session: sess, delay: s.sendDelay}
+}
+
+type slowSession struct {
+	*connection.Session
+	delay time.Duration
+	sent  int
+}
+
+func (w *slowSession) Send(f *protocol.Frame) error {
+	err := w.Session.Send(f)
+	w.sent += len(f.Payload)
+	if w.sent >= 4<<20 {
+		w.sent = 0
+		time.Sleep(w.delay)
+	}
+	return err
 }
