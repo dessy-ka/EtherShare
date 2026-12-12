@@ -1,0 +1,117 @@
+name: EtherShare Release
+
+# Pushing a tag such as v1.0.0 builds the app on Windows, runs the tests and publishes a
+# GitHub Release with the downloads attached. "Run workflow" does the same for an existing tag.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to release, e.g. v1.0.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Work out the version
+        id: v
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          PKG=$(node -p "require('./frontend/package.json').version")
+          if [ "$PKG" != "$VERSION" ]; then
+            echo "::error::Tag $TAG does not match frontend/package.json version $PKG. Bump the version first."
+            exit 1
+          fi
+
+      - name: Read this version's section of CHANGELOG.md
+        shell: bash
+        run: |
+          VERSION="${{ steps.v.outputs.version }}"
+          awk -v v="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > release_notes.md
+          if ! grep -q '[^[:space:]]' release_notes.md; then
+            echo "::error::CHANGELOG.md has no entry for $VERSION. Add a '## [$VERSION] - date' section and try again."
+            exit 1
+          fi
+          echo "---- release notes ----"
+          cat release_notes.md
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+
+      - name: Install frontend dependencies
+        run: cd frontend && pnpm install
+
+      - name: Run Go tests
+        run: go test ./backend/... -race -count=1
+
+      - name: TypeScript type check
+        run: cd frontend && pnpm tsc --noEmit
+
+      - name: Build application
+        run: wails3 build
+
+      - name: Collect downloads
+        id: files
+        shell: bash
+        run: |
+          VERSION="${{ steps.v.outputs.version }}"
+          mkdir dist
+          cp build/bin/ethershare.exe "dist/EtherShare-${VERSION}-windows-amd64-portable.exe"
+
+      # Required: if the installer cannot be built, nothing is published.
+      - name: Build Windows installer
+        shell: bash
+        run: |
+          VERSION="${{ steps.v.outputs.version }}"
+          choco install nsis -y --no-progress
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          wails3 task windows:package
+          INSTALLER=build/bin/ethershare-amd64-installer.exe
+          if [ ! -f "$INSTALLER" ]; then
+            echo "::error::installer was not produced"
+            exit 1
+          fi
+          cp "$INSTALLER" "dist/EtherShare-${VERSION}-windows-amd64-setup.exe"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.v.outputs.tag }}
+          name: EtherShare ${{ steps.v.outputs.version }}
+          body_path: release_notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.v.outputs.version, '-') }}
+          files: dist/*
+          fail_on_unmatched_files: true

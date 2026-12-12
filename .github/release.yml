@@ -1,0 +1,18 @@
+# Groups the automatic "What's changed" list on each GitHub Release by pull request label.
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: "New features"
+      labels: [enhancement, feature]
+    - title: "Bug fixes"
+      labels: [bug, fix]
+    - title: "Security"
+      labels: [security]
+    - title: "Build and maintenance"
+      labels: [ci, build, chore, dependencies]
+    - title: "Documentation"
+      labels: [documentation]
+    - title: "Other changes"
+      labels: ["*"]
