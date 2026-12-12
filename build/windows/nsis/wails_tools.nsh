@@ -260,3 +260,5 @@ RequestExecutionLevel "${REQUEST_EXECUTION_LEVEL}"
 !macro wails.unassociateCustomProtocols
     ; Delete app custom protocol associations
     
+
+!macroend
