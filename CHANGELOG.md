@@ -9,6 +9,12 @@ heading matches the tag (tag `v1.0.0` uses `[1.0.0]`).
 Write for users, not developers. GitHub adds the list of merged pull requests
 under "What's changed" on its own.
 
+## [1.0.1] - 2026-12-12
+
+### Changed
+- Uninstalling now asks whether to also delete your EtherShare settings, paired devices and transfer history. The default is No, so reinstalling or updating keeps your paired devices. Files you have received are never deleted.
+- For scripted uninstalls, `uninstall.exe /S` keeps your data and `uninstall.exe /S /DELETEDATA` deletes it.
+
 ## [1.0.0] - 2026-12-12
 
 First stable release.
