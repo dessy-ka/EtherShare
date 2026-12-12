@@ -36,6 +36,17 @@ jobs:
             echo "::error::Tag $TAG does not match frontend/package.json version $PKG. Bump the version first."
             exit 1
           fi
+          # Every other place that carries the version must agree too.
+          check() {
+            if ! grep -q "$2" "$1"; then
+              echo "::error::$1 does not contain version $VERSION ($2). Bump it before tagging."
+              exit 1
+            fi
+          }
+          check build/config.yml "version: \"$VERSION\""
+          check build/windows/info.json "\"product_version\": \"$VERSION\""
+          check build/windows/nsis/wails_tools.nsh "INFO_PRODUCTVERSION \"$VERSION\""
+          check backend/app/service.go "AppVersion:      \"$VERSION\""
 
       - name: Read this version's section of CHANGELOG.md
         shell: bash

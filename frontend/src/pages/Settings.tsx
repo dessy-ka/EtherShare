@@ -288,7 +288,7 @@ export const Settings: React.FC<SettingsProps> = ({
             <div className="muted">Simple, direct peer-to-peer file transfers over Ethernet.</div>
             <div className="settingrow">
               <strong>Application version</strong>
-              <span style={{ fontSize: 'var(--text-sm)' }}>1.0.0 (LFTP v1)</span>
+              <span style={{ fontSize: 'var(--text-sm)' }}>1.0.1 (LFTP v1)</span>
             </div>
           </div>
         )}
