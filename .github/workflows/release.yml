@@ -99,12 +99,9 @@ jobs:
           VERSION="${{ steps.v.outputs.version }}"
           choco install nsis -y --no-progress
           export PATH="$PATH:/c/Program Files (x86)/NSIS"
-          if [ ! -f build/windows/nsis/project.nsi ]; then
-            wails3 task common:update:build-assets
-          fi
           wails3 task windows:package
-          INSTALLER=$(find build -iname '*installer*.exe' -not -path '*/node_modules/*' | head -n 1)
-          if [ -z "$INSTALLER" ]; then
+          INSTALLER=build/bin/ethershare-amd64-installer.exe
+          if [ ! -f "$INSTALLER" ]; then
             echo "::error::installer was not produced"
             exit 1
           fi
