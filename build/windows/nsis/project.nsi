@@ -67,8 +67,13 @@ Section "Install"
     !insertmacro wails.writeUninstaller
 SectionEnd
 
-# Uninstalling removes the program and shortcuts. Paired devices, history and received
-# files are kept, so reinstalling does not lose them.
+# Uninstalling removes the program and shortcuts. It then asks whether to also delete the
+# app's own data (settings, paired devices, history and unfinished downloads). Files you
+# have received are never deleted. Answering No keeps everything, so a reinstall or update
+# does not lose your paired devices.
+#
+# For scripted uninstalls: "uninstall.exe /S" keeps the data, "uninstall.exe /S /DELETEDATA"
+# deletes it.
 Section "Uninstall"
     !insertmacro wails.setShellContext
 
@@ -81,4 +86,15 @@ Section "Uninstall"
     !insertmacro wails.unassociateCustomProtocols
 
     !insertmacro wails.deleteUninstaller
+
+    ${un.GetParameters} $R0
+    ClearErrors
+    ${un.GetOptions} $R0 "/DELETEDATA" $R1
+    IfErrors 0 deletedata
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also delete your EtherShare settings, paired devices and transfer history?$\r$\n$\r$\nFiles you have received are never deleted." /SD IDNO IDNO keepdata
+    deletedata:
+    # The app keeps its data per user in %APPDATA%\EtherShare (folder name set in backend/app).
+    SetShellVarContext current
+    RMDir /r "$APPDATA\EtherShare"
+    keepdata:
 SectionEnd

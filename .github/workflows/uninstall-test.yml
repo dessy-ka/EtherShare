@@ -1,0 +1,51 @@
+name: Uninstall test (temporary)
+on:
+  push:
+    branches: [uninstall-data]
+    paths: ['.github/workflows/uninstall-test.yml', 'build/windows/nsis/**']
+jobs:
+  uninstall:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27.4' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: pnpm/action-setup@v4
+        with: { version: 12.26.0 }
+      - run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+      - run: cd frontend && pnpm install
+      - run: choco install nsis -y --no-progress
+      - name: Build installer
+        shell: bash
+        run: |
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          wails3 task windows:package
+          ls build/bin
+      - name: Install, then uninstall keeping data, then uninstall deleting data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inst = "$env:ProgramFiles\EtherShare\EtherShare"
+          $data = "$env:APPDATA\EtherShare"
+          $recv = "$env:USERPROFILE\Downloads\EtherShare"
+          function Install { Start-Process -FilePath build\bin\ethershare-amd64-installer.exe -ArgumentList '/S' -Wait; if (-not (Test-Path "$inst\ethershare.exe")) { throw "install failed" } }
+          function Seed { New-Item -ItemType Directory -Force "$data\keys","$data\tmp",$recv | Out-Null; Set-Content "$data\ethershare.db" 'x'; Set-Content "$recv\received.txt" 'x' }
+
+          Install; Seed
+          Write-Host "== uninstall /S (should keep data)"
+          Start-Process -FilePath "$inst\uninstall.exe" -ArgumentList "/S _?=$inst" -Wait
+          if (Test-Path "$inst\ethershare.exe") { throw "program not removed" }
+          if (-not (Test-Path "$data\ethershare.db")) { throw "data was deleted but should be kept" }
+          if (-not (Test-Path "$recv\received.txt")) { throw "received file deleted" }
+          Write-Host "kept data: OK"
+
+          Remove-Item -Recurse -Force $inst -ErrorAction SilentlyContinue
+          Install; Seed
+          Write-Host "== uninstall /S /DELETEDATA (should delete data, keep received files)"
+          Start-Process -FilePath "$inst\uninstall.exe" -ArgumentList "/S /DELETEDATA _?=$inst" -Wait
+          if (Test-Path "$inst\ethershare.exe") { throw "program not removed" }
+          if (Test-Path $data) { throw "data was not deleted" }
+          if (-not (Test-Path "$recv\received.txt")) { throw "received file deleted" }
+          Write-Host "deleted data, kept received files: OK"
