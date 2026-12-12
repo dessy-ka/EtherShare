@@ -39,6 +39,16 @@ func NewSender(chunkSize int, logger *slog.Logger) *Sender {
 
 // Send streams all files in t to w, emitting TransferProgress updates and honoring pause/cancel via ctx.
 func (s *Sender) Send(ctx context.Context, w io.Writer, t *Transfer, resumeOffsets map[uint32]int64, progressCh chan<- TransferProgress) error {
+	return s.send(ctx, func(frame *protocol.Frame) error { return protocol.WriteFrame(w, frame) }, t, resumeOffsets, progressCh)
+}
+
+// SendSession serializes every protocol frame through the authenticated session writer.
+// Control messages such as pause can then safely share the connection with FILE_DATA.
+func (s *Sender) SendSession(ctx context.Context, session interface{ Send(*protocol.Frame) error }, t *Transfer, resumeOffsets map[uint32]int64, progressCh chan<- TransferProgress) error {
+	return s.send(ctx, session.Send, t, resumeOffsets, progressCh)
+}
+
+func (s *Sender) send(ctx context.Context, writeFrame func(*protocol.Frame) error, t *Transfer, resumeOffsets map[uint32]int64, progressCh chan<- TransferProgress) error {
 	tid := protocol.EncodeTransferID(t.ID)
 	tracker := NewProgressTracker()
 	buf := make([]byte, s.chunkSize)
@@ -50,7 +60,7 @@ func (s *Sender) Send(ctx context.Context, w io.Writer, t *Transfer, resumeOffse
 	if err != nil {
 		return err
 	}
-	if err := protocol.WriteFrame(w, startFrame); err != nil {
+	if err := writeFrame(startFrame); err != nil {
 		return fmt.Errorf("write TRANSFER_START: %w", err)
 	}
 
@@ -97,7 +107,7 @@ func (s *Sender) Send(ctx context.Context, w io.Writer, t *Transfer, resumeOffse
 					Offset:     offset,
 					Payload:    buf[:n],
 				}
-				if err := protocol.WriteFrame(w, frame); err != nil {
+				if err := writeFrame(frame); err != nil {
 					_ = src.Close()
 					return fmt.Errorf("write FILE_DATA: %w", err)
 				}
@@ -144,7 +154,7 @@ func (s *Sender) Send(ctx context.Context, w io.Writer, t *Transfer, resumeOffse
 	if err != nil {
 		return err
 	}
-	if err := protocol.WriteFrame(w, doneFrame); err != nil {
+	if err := writeFrame(doneFrame); err != nil {
 		return fmt.Errorf("write TRANSFER_COMPLETE: %w", err)
 	}
 
@@ -161,6 +171,6 @@ func (s *Sender) Send(ctx context.Context, w io.Writer, t *Transfer, resumeOffse
 	}
 
 	t.CompletedAt = time.Now()
-	t.State = StateCompleted
+	// State belongs to the Queue, which guards it; the receiver may be changing it right now.
 	return nil
 }

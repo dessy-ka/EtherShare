@@ -77,6 +77,13 @@ export function GetTrustedDevices(): $CancellablePromise<storage$0.TrustedDevice
     return $Call.ByID(2506606016);
 }
 
+/**
+ * HandleDroppedFiles stats native OS paths dropped onto the window and pushes them to the UI.
+ */
+export function HandleDroppedFiles(paths: string[] | null): $CancellablePromise<void> {
+    return $Call.ByID(321114309, paths);
+}
+
 export function InitiatePairing(peerID: string, code: string): $CancellablePromise<security$0.PairingResult | null> {
     return $Call.ByID(2721758707, peerID, code);
 }
@@ -95,6 +102,13 @@ export function RejectTransfer(transferID: string): $CancellablePromise<void> {
 
 export function ResumeTransfer(transferID: string): $CancellablePromise<void> {
     return $Call.ByID(3777902582, transferID);
+}
+
+/**
+ * RetryTransfer re-queues a failed or interrupted outbound transfer from this session.
+ */
+export function RetryTransfer(transferID: string): $CancellablePromise<void> {
+    return $Call.ByID(770914235, transferID);
 }
 
 export function RevokeTrust(deviceID: string): $CancellablePromise<void> {

@@ -39,6 +39,24 @@ func NewMDNSDiscovery(deviceID, deviceName string, port int, logger *slog.Logger
 	}
 }
 
+// SetPort updates the advertised TCP port (call before Start).
+func (m *MDNSDiscovery) SetPort(port int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if port > 0 {
+		m.port = port
+	}
+}
+
+// SetDeviceName updates the advertised device name.
+func (m *MDNSDiscovery) SetDeviceName(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if name != "" {
+		m.deviceName = name
+	}
+}
+
 // Start begins advertising the local service on the selected interface and browsing for peers.
 // Note: Discovery packets never include pairing secrets, private keys, or filenames.
 func (m *MDNSDiscovery) Start(ctx context.Context, ifIndex uint32, ips []net.IP, onPeer func(PeerEndpoint)) error {

@@ -24,9 +24,12 @@ type TransferRecord struct {
 // TransferFileRecord represents a persisted file row in SQLite.
 type TransferFileRecord struct {
 	ID               int64  `json:"id"`
+	FileID           uint32 `json:"file_id"`
 	TransferID       string `json:"transfer_id"`
 	FileName         string `json:"file_name"`
 	RelativePath     string `json:"relative_path"`
+	SourcePath       string `json:"source_path,omitempty"`
+	DestPath         string `json:"dest_path,omitempty"`
 	FileSize         int64  `json:"file_size"`
 	SHA256           string `json:"sha256"`
 	TransferredBytes int64  `json:"transferred_bytes"`
@@ -44,6 +47,91 @@ func NewTransferStore(db *Database) *TransferStore {
 	return &TransferStore{db: db}
 }
 
+// InterruptOpenTransfers marks work that was active when the prior process exited.
+func (s *TransferStore) InterruptOpenTransfers() error {
+	_, err := s.db.DB().Exec(`UPDATE transfers SET status = 'interrupted' WHERE status IN ('active', 'paused', 'pending')`)
+	return err
+}
+
+// StartTransfer atomically persists transfer metadata and its ordered file manifest.
+// Existing completed receiver files are preserved when the same transfer is retried.
+func (s *TransferStore) StartTransfer(t TransferRecord, files []TransferFileRecord) error {
+	tx, err := s.db.DB().Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	status := t.Status
+	if status == "queued" {
+		status = "pending"
+	}
+	_, err = tx.Exec(`INSERT INTO transfers (transfer_id, sender_id, receiver_id, direction, total_bytes, transferred_bytes, file_count, status)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(transfer_id) DO UPDATE SET sender_id=excluded.sender_id, receiver_id=excluded.receiver_id,
+		direction=excluded.direction, total_bytes=excluded.total_bytes, transferred_bytes=0, file_count=excluded.file_count,
+		status=excluded.status, error_message=NULL, completed_at=NULL`, t.TransferID, t.SenderID, t.ReceiverID, t.Direction, t.TotalBytes, t.FileCount, status)
+	if err != nil {
+		return err
+	}
+	var maxID uint32
+	for _, f := range files {
+		if f.FileID > maxID {
+			maxID = f.FileID
+		}
+	}
+	_, err = tx.Exec(`DELETE FROM transfer_files WHERE transfer_id = ? AND file_id > ?`, t.TransferID, maxID)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		_, err = tx.Exec(`INSERT INTO transfer_files (transfer_id, file_id, file_name, relative_path, source_path, dest_path, file_size, sha256, transferred_bytes, status)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transfer_id, file_id) DO UPDATE SET
+			file_name=excluded.file_name, relative_path=excluded.relative_path, source_path=excluded.source_path, file_size=excluded.file_size, sha256=excluded.sha256,
+			dest_path=CASE WHEN transfer_files.status='completed' AND excluded.dest_path<>'' AND transfer_files.sha256=excluded.sha256 AND transfer_files.relative_path=excluded.relative_path THEN transfer_files.dest_path ELSE '' END,
+			transferred_bytes=CASE WHEN transfer_files.status='completed' AND excluded.dest_path<>'' AND transfer_files.sha256=excluded.sha256 AND transfer_files.relative_path=excluded.relative_path THEN transfer_files.transferred_bytes ELSE 0 END,
+			status=CASE WHEN transfer_files.status='completed' AND excluded.dest_path<>'' AND transfer_files.sha256=excluded.sha256 AND transfer_files.relative_path=excluded.relative_path THEN 'completed' ELSE excluded.status END`,
+			f.TransferID, f.FileID, f.FileName, f.RelativePath, f.SourcePath, f.DestPath, f.FileSize, f.SHA256, f.TransferredBytes, f.Status)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *TransferStore) MarkTransferFileCompleted(transferID string, fileID uint32, destPath string) error {
+	_, err := s.db.DB().Exec(`UPDATE transfer_files SET status='completed', dest_path=?, transferred_bytes=file_size WHERE transfer_id=? AND file_id=?`, destPath, transferID, fileID)
+	return err
+}
+
+func (s *TransferStore) GetTransfer(transferID string) (*TransferRecord, error) {
+	var r TransferRecord
+	var completed sql.NullTime
+	err := s.db.DB().QueryRow(`SELECT id, transfer_id, sender_id, receiver_id, direction, total_bytes, transferred_bytes, file_count, status, COALESCE(error_message,''), created_at, completed_at FROM transfers WHERE transfer_id=?`, transferID).Scan(&r.ID, &r.TransferID, &r.SenderID, &r.ReceiverID, &r.Direction, &r.TotalBytes, &r.TransferredBytes, &r.FileCount, &r.Status, &r.ErrorMessage, &r.CreatedAt, &completed)
+	if err != nil {
+		return nil, err
+	}
+	if completed.Valid {
+		r.CompletedAt = &completed.Time
+	}
+	return &r, nil
+}
+
+func (s *TransferStore) ResumableReceiveIDs() ([]string, error) {
+	rows, err := s.db.DB().Query(`SELECT transfer_id FROM transfers WHERE direction='receive' AND status IN ('failed','interrupted','paused')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *TransferStore) CreateTransfer(t TransferRecord) error {
 	_, err := s.db.DB().Exec(`
 		INSERT INTO transfers (transfer_id, sender_id, receiver_id, direction, total_bytes, transferred_bytes, file_count, status)
@@ -53,8 +141,11 @@ func (s *TransferStore) CreateTransfer(t TransferRecord) error {
 }
 
 func (s *TransferStore) UpdateTransferStatus(transferID, status string, transferredBytes int64) error {
+	if status == "queued" {
+		status = "pending"
+	}
 	_, err := s.db.DB().Exec(`
-		UPDATE transfers SET status = ?, transferred_bytes = ? WHERE transfer_id = ?
+		UPDATE transfers SET status = ?, transferred_bytes = ?, error_message = NULL WHERE transfer_id = ?
 	`, status, transferredBytes, transferID)
 	return err
 }
@@ -108,17 +199,19 @@ func (s *TransferStore) GetTransferHistory(limit, offset int) ([]TransferRecord,
 
 func (s *TransferStore) AddTransferFile(f TransferFileRecord) error {
 	_, err := s.db.DB().Exec(`
-		INSERT INTO transfer_files (transfer_id, file_name, relative_path, file_size, sha256, transferred_bytes, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, f.TransferID, f.FileName, f.RelativePath, f.FileSize, f.SHA256, f.TransferredBytes, f.Status)
+		INSERT INTO transfer_files (transfer_id, file_id, file_name, relative_path, source_path, dest_path, file_size, sha256, transferred_bytes, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transfer_id, file_id) DO UPDATE SET
+		file_name=excluded.file_name, relative_path=excluded.relative_path, source_path=excluded.source_path, dest_path=excluded.dest_path,
+		file_size=excluded.file_size, sha256=excluded.sha256, transferred_bytes=excluded.transferred_bytes, status=excluded.status
+	`, f.TransferID, f.FileID, f.FileName, f.RelativePath, f.SourcePath, f.DestPath, f.FileSize, f.SHA256, f.TransferredBytes, f.Status)
 	return err
 }
 
 func (s *TransferStore) GetTransferFiles(transferID string) ([]TransferFileRecord, error) {
 	rows, err := s.db.DB().Query(`
-		SELECT id, transfer_id, file_name, relative_path, file_size, COALESCE(sha256,''),
+		SELECT id, file_id, transfer_id, file_name, relative_path, COALESCE(source_path,''), COALESCE(dest_path,''), file_size, COALESCE(sha256,''),
 		       transferred_bytes, status, COALESCE(error_message,'')
-		FROM transfer_files WHERE transfer_id = ?
+		FROM transfer_files WHERE transfer_id = ? ORDER BY id
 	`, transferID)
 	if err != nil {
 		return nil, err
@@ -128,7 +221,7 @@ func (s *TransferStore) GetTransferFiles(transferID string) ([]TransferFileRecor
 	var out []TransferFileRecord
 	for rows.Next() {
 		var f TransferFileRecord
-		if err := rows.Scan(&f.ID, &f.TransferID, &f.FileName, &f.RelativePath, &f.FileSize,
+		if err := rows.Scan(&f.ID, &f.FileID, &f.TransferID, &f.FileName, &f.RelativePath, &f.SourcePath, &f.DestPath, &f.FileSize,
 			&f.SHA256, &f.TransferredBytes, &f.Status, &f.ErrorMessage); err != nil {
 			return nil, err
 		}

@@ -15,6 +15,9 @@ const (
 	HeaderSize        = 33
 	MaxControlPayload = 65536   // 64 KiB for control messages
 	MaxDataPayload    = 4194304 // 4 MiB for FILE_DATA chunks
+	// MaxManifestPayload bounds FILE_OFFER and FILE_ACCEPT, which grow with the file count.
+	// It is sized for 10,000 entries with long paths.
+	MaxManifestPayload = 16 << 20
 )
 
 var (
@@ -56,15 +59,23 @@ func IsKnownMessageType(msgType uint8) bool {
 	}
 }
 
+func maxPayloadFor(msgType uint8) int {
+	switch msgType {
+	case MsgFileData:
+		return MaxDataPayload
+	case MsgFileOffer, MsgFileAccept:
+		return MaxManifestPayload
+	default:
+		return MaxControlPayload
+	}
+}
+
 // WriteFrame encodes and writes a single Frame in big-endian byte order.
 func WriteFrame(w io.Writer, frame *Frame) error {
 	if frame == nil {
 		return errors.New("cannot write nil frame")
 	}
-	maxLen := MaxControlPayload
-	if IsDataMessage(frame.MsgType) {
-		maxLen = MaxDataPayload
-	}
+	maxLen := maxPayloadFor(frame.MsgType)
 	if len(frame.Payload) > maxLen {
 		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(frame.Payload), maxLen)
 	}
@@ -104,10 +115,7 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	offset := int64(binary.BigEndian.Uint64(hdr[21:29]))
 	payloadLen := binary.BigEndian.Uint32(hdr[29:33])
 
-	maxLen := uint32(MaxControlPayload)
-	if IsDataMessage(msgType) {
-		maxLen = uint32(MaxDataPayload)
-	}
+	maxLen := uint32(maxPayloadFor(msgType))
 	if payloadLen > maxLen {
 		return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, payloadLen, maxLen)
 	}

@@ -76,7 +76,7 @@ func (d *Database) Migrate(migrationsDir string) error {
 				}
 			}
 			if len(files) > 0 {
-				return nil
+				return d.ensureTransferRetryColumns()
 			}
 		}
 	}
@@ -85,7 +85,78 @@ func (d *Database) Migrate(migrationsDir string) error {
 	if _, err := d.db.Exec(baselineSchemaSQL); err != nil {
 		return fmt.Errorf("apply baseline schema: %w", err)
 	}
-	return nil
+	return d.ensureTransferRetryColumns()
+}
+
+// ensureTransferSourcePath upgrades existing databases for durable outgoing retries.
+func (d *Database) ensureTransferRetryColumns() error {
+	rows, err := d.db.Query(`PRAGMA table_info(transfer_files)`)
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for name, decl := range map[string]string{"source_path": "TEXT NOT NULL DEFAULT ''", "file_id": "INTEGER NOT NULL DEFAULT 0", "dest_path": "TEXT NOT NULL DEFAULT ''"} {
+		if !columns[name] {
+			if _, err := d.db.Exec(`ALTER TABLE transfer_files ADD COLUMN ` + name + ` ` + decl); err != nil {
+				return err
+			}
+		}
+	}
+	// Remove duplicate rows left by older retry code before installing the stable key.
+	// Prefer a previously completed destination, otherwise keep the newest attempt.
+	if _, err := d.db.Exec(`DELETE FROM transfer_files WHERE id IN (
+		SELECT id FROM (
+			SELECT id, ROW_NUMBER() OVER (
+				PARTITION BY transfer_id, lower(relative_path)
+				ORDER BY CASE WHEN status='completed' AND COALESCE(dest_path,'')<>'' THEN 1 ELSE 0 END DESC, id DESC
+			) AS duplicate_rank
+			FROM transfer_files
+		) WHERE duplicate_rank > 1
+	)`); err != nil {
+		return err
+	}
+	rows, err = d.db.Query(`SELECT id, transfer_id FROM transfer_files WHERE file_id = 0 ORDER BY transfer_id, id`)
+	if err != nil {
+		return err
+	}
+	type legacyFile struct {
+		id         int64
+		transferID string
+	}
+	var legacy []legacyFile
+	for rows.Next() {
+		var f legacyFile
+		if err := rows.Scan(&f.id, &f.transferID); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, f)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	counts := map[string]uint32{}
+	for _, f := range legacy {
+		counts[f.transferID]++
+		if _, err := d.db.Exec(`UPDATE transfer_files SET file_id = ? WHERE id = ?`, counts[f.transferID], f.id); err != nil {
+			return err
+		}
+	}
+	_, err = d.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_transfer_files_transfer_file_id ON transfer_files(transfer_id, file_id)`)
+	return err
 }
 
 // Close closes the database connection.
@@ -134,6 +205,9 @@ CREATE TABLE IF NOT EXISTS transfer_files (
     transfer_id TEXT NOT NULL REFERENCES transfers(transfer_id) ON DELETE CASCADE,
     file_name TEXT NOT NULL,
     relative_path TEXT NOT NULL,
+    file_id INTEGER NOT NULL DEFAULT 0,
+    source_path TEXT NOT NULL DEFAULT '',
+    dest_path TEXT NOT NULL DEFAULT '',
     file_size INTEGER NOT NULL DEFAULT 0,
     sha256 TEXT,
     transferred_bytes INTEGER NOT NULL DEFAULT 0,

@@ -8,6 +8,7 @@ interface AllTransfersProps {
   onBack: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
+  onRetry: (id: string) => void;
   onCancel: (id: string) => void;
 }
 
@@ -19,22 +20,24 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
   onBack,
   onPause,
   onResume,
+  onRetry,
   onCancel,
 }) => {
   const [filter, setFilter] = useState<FilterKind>('all');
   const [page, setPage] = useState(1);
 
   const activeCount = useMemo(
-    () => transfers.filter((t) => t.state === 'active' || t.state === 'queued').length,
+    () => transfers.filter((t) => t.state === 'active' || t.state === 'queued' || t.state === 'preparing' || t.state === 'paused').length,
     [transfers]
   );
 
   const filtered = useMemo(() => {
     return transfers.filter((t) => {
       if (filter === 'all') return true;
-      if (filter === 'active') return t.state === 'active' || t.state === 'queued';
+      if (filter === 'active')
+        return t.state === 'active' || t.state === 'queued' || t.state === 'preparing' || t.state === 'paused';
       if (filter === 'completed') return t.state === 'completed';
-      if (filter === 'failed') return t.state === 'failed' || t.state === 'cancelled';
+      if (filter === 'failed') return t.state === 'failed' || t.state === 'cancelled' || t.state === 'interrupted';
       return true;
     });
   }, [transfers, filter]);
@@ -104,6 +107,7 @@ export const AllTransfers: React.FC<AllTransfersProps> = ({
               transfer={t}
               onPause={onPause}
               onResume={onResume}
+              onRetry={onRetry}
               onCancel={onCancel}
             />
           ))

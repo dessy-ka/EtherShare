@@ -34,6 +34,24 @@ func NewEngine(deviceID, deviceName string, tcpPort int, logger *slog.Logger) *E
 	}
 }
 
+// SetTCPPort updates the advertised TCP listener port for mDNS and UDP fallback.
+func (e *Engine) SetTCPPort(port int) {
+	if port <= 0 {
+		return
+	}
+	e.mdns.SetPort(port)
+	e.udp.SetTCPPort(uint16(port))
+}
+
+// SetDeviceName updates the advertised display name for mDNS and UDP fallback.
+func (e *Engine) SetDeviceName(name string) {
+	if name == "" {
+		return
+	}
+	e.mdns.SetDeviceName(name)
+	e.udp.SetDeviceName(name)
+}
+
 // Start launches mDNS (primary) and UDP fallback discovery on the selected Ethernet adapter.
 func (e *Engine) Start(ctx context.Context, adapterIPv4, adapterIPv6 net.IP, ifIndex, ipv6IfIndex uint32) error {
 	e.mu.Lock()

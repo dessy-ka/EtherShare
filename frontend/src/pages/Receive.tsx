@@ -2,7 +2,8 @@ import React from 'react';
 import type { IncomingRequest, Transfer } from '../types/ethershare';
 import { formatBytes } from '../utils/format';
 import { TransferRow } from '../components/TransferRow';
-import { ArrowRight, Check, Laptop, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowRight, Check, Inbox, Laptop, X } from 'lucide-react';
+import { EmptyState } from '../components/EmptyState';
 
 interface ReceiveProps {
   requests: IncomingRequest[];
@@ -15,6 +16,7 @@ interface ReceiveProps {
   activeTransfers: Transfer[];
   onViewReceivedFiles: () => void;
   onPause: (id: string) => void;
+  onResume: (id: string) => void;
   onCancel: (id: string) => void;
 }
 
@@ -29,10 +31,13 @@ export const Receive: React.FC<ReceiveProps> = ({
   activeTransfers,
   onViewReceivedFiles,
   onPause,
+  onResume,
   onCancel,
 }) => {
   const incomingActive = activeTransfers.filter(
-    (t) => t.direction === 'receive' && (t.state === 'active' || t.state === 'queued')
+    (t) =>
+      t.direction === 'receive' &&
+      (t.state === 'active' || t.state === 'queued' || t.state === 'paused')
   );
 
   return (
@@ -41,12 +46,15 @@ export const Receive: React.FC<ReceiveProps> = ({
         {/* Incoming Transfer Requests (Section 7.5: no "New request" badge) */}
         <div className="panel">
           <div className="heading">Incoming transfers</div>
-          <div className="muted">Files sent to this computer will appear here.</div>
-
-          {requests.length === 0 ? (
-            <div className="muted" style={{ marginTop: 16 }}>
-              No pending incoming requests.
-            </div>
+          <div className="muted">Review incoming requests before accepting files.</div>
+          <div className={`stable-content-region ${requests.length === 0 ? 'is-empty' : 'has-items'}`}>
+            {requests.length === 0 ? (
+            <EmptyState
+              compact
+              icon={Inbox}
+              title="No incoming transfers"
+              description="When another device sends files to this computer, its request will appear here for you to review."
+            />
           ) : (
             requests.map((req) => (
               <div key={req.transfer_id} className="request">
@@ -86,10 +94,8 @@ export const Receive: React.FC<ReceiveProps> = ({
               </div>
             ))
           )}
-
-          <div className="muted" style={{ marginTop: 12 }}>
-            New devices must be approved before sending.
           </div>
+          <div className="muted" style={{ marginTop: 12 }}>New devices must be approved before sending.</div>
         </div>
 
         {/* Receiving Status */}
@@ -131,20 +137,26 @@ export const Receive: React.FC<ReceiveProps> = ({
           </button>
         </div>
         <div className="muted">Transfers currently being received.</div>
-        {incomingActive.length === 0 ? (
-          <div className="muted" style={{ marginTop: 12 }}>
-            No active incoming transfers.
-          </div>
+        <div className={`stable-content-region ${incomingActive.length === 0 ? 'is-empty' : 'has-items'}`}>
+          {incomingActive.length === 0 ? (
+          <EmptyState
+            compact
+            icon={ArrowDownToLine}
+            title="No active transfers"
+            description="Files being received will show their progress here."
+          />
         ) : (
           incomingActive.map((t) => (
             <TransferRow
               key={t.id}
               transfer={t}
               onPause={onPause}
+              onResume={onResume}
               onCancel={onCancel}
             />
           ))
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

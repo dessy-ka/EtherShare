@@ -77,3 +77,24 @@ func TestPeerRegistryDeduplication(t *testing.T) {
 		t.Fatalf("expected merged addresses and sources, got %+v", peers[0])
 	}
 }
+
+func TestMergeIPsPrefersNewestAnnouncement(t *testing.T) {
+	old := net.ParseIP("169.254.1.1")
+	fresh := net.ParseIP("169.254.2.2")
+	got := mergeIPs([]net.IP{old}, []net.IP{fresh})
+	if len(got) != 2 || !got[0].Equal(fresh) {
+		t.Fatalf("got %v, want fresh address first", got)
+	}
+}
+
+func TestMergeIPsKeepsOnlyTheNewestAddresses(t *testing.T) {
+	var old []net.IP
+	for i := 1; i <= 12; i++ {
+		old = append(old, net.IPv4(169, 254, 1, byte(i)))
+	}
+	fresh := net.ParseIP("169.254.9.9")
+	got := mergeIPs(old, []net.IP{fresh})
+	if len(got) != maxPeerAddresses || !got[0].Equal(fresh) {
+		t.Fatalf("got %d addresses, first %v; want %d with the fresh one first", len(got), got[0], maxPeerAddresses)
+	}
+}

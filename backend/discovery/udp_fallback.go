@@ -49,6 +49,24 @@ func NewUDPFallback(deviceIDHex, deviceName string, tcpPort uint16, logger *slog
 	}
 }
 
+// SetTCPPort updates the advertised TCP listener port (call before Start).
+func (u *UDPFallback) SetTCPPort(port uint16) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if port > 0 {
+		u.tcpPort = port
+	}
+}
+
+// SetDeviceName updates the advertised device name.
+func (u *UDPFallback) SetDeviceName(name string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if name != "" {
+		u.deviceName = name
+	}
+}
+
 // Start begins sending and receiving UDP discovery beacons bound to the selected Ethernet adapter.
 func (u *UDPFallback) Start(ctx context.Context, adapterIPv4, adapterIPv6 net.IP, ifIndex, ipv6IfIndex uint32, onPeer func(PeerEndpoint)) error {
 	u.mu.Lock()
