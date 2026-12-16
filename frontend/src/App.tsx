@@ -46,6 +46,30 @@ export const App: React.FC = () => {
     toast(msg, { duration: 3000 });
   }, []);
 
+  // Which incoming request is being answered right now, so a double click can't send twice.
+  const [busyRequestID, setBusyRequestID] = useState<string | null>(null);
+
+  // Accept/decline: either way the request is settled or gone, so re-read the list instead of
+  // guessing what it now looks like.
+  const answerRequest = useCallback(
+    async (id: string, action: () => Promise<unknown>, doneMessage: string) => {
+      setBusyRequestID(id);
+      try {
+        await action();
+        showToast(doneMessage);
+      } catch (e) {
+        showToast(String(e));
+      }
+      setIncomingReqs((await bridge.getIncomingRequests().catch(() => null)) || []);
+      setBusyRequestID(null);
+    },
+    [showToast]
+  );
+  const acceptRequest = (id: string) =>
+    answerRequest(id, () => bridge.acceptTransfer(id), 'Transfer accepted.');
+  const declineRequest = (id: string) =>
+    answerRequest(id, () => bridge.rejectTransfer(id), 'Transfer declined.');
+
   // Pause/resume/cancel: always show a refusal and always re-read the list, so a row never
   // keeps showing buttons for a state the backend has already left.
   const runTransferAction = useCallback(
@@ -312,7 +336,10 @@ export const App: React.FC = () => {
         activeSection={activeNavSection}
         onSelect={(sec) => setPage(sec)}
         networkStatus={networkStatus}
-        incomingCount={incomingReqs.length}
+        incomingRequests={incomingReqs}
+        busyRequestID={busyRequestID}
+        onAcceptRequest={acceptRequest}
+        onDeclineRequest={declineRequest}
       />
 
       <main className="main">
@@ -364,7 +391,6 @@ export const App: React.FC = () => {
 
         {page === 'receive' && (
           <Receive
-            requests={incomingReqs}
             receiveDir={settings['receive_directory'] || ''}
             askBeforeAccept={settings['auto_accept_trusted'] !== '1'}
             onToggleAsk={() =>
@@ -374,25 +400,6 @@ export const App: React.FC = () => {
               )
             }
             onChangeFolder={handleChangeReceiveDir}
-            onAccept={async (id) => {
-              try {
-                await bridge.acceptTransfer(id);
-                showToast('Transfer accepted.');
-              } catch (e) {
-                showToast(String(e));
-              }
-              // Either way the request is settled or gone; re-read instead of guessing.
-              setIncomingReqs((await bridge.getIncomingRequests().catch(() => null)) || []);
-            }}
-            onDecline={async (id) => {
-              try {
-                await bridge.rejectTransfer(id);
-                showToast('Transfer declined.');
-              } catch (e) {
-                showToast(String(e));
-              }
-              setIncomingReqs((await bridge.getIncomingRequests().catch(() => null)) || []);
-            }}
             activeTransfers={transfers}
             onViewReceivedFiles={() => setPage('received')}
             onPause={pauseTransfer}
