@@ -131,8 +131,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title={statusText}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M8 3v3M16 3v3M7 6h10v5l-2 2H9l-2-2V6Z" />
-            <path d="M10 9v1M14 9v1M12 13v2a3 3 0 0 0 6 0v-1" />
+            {/* The drawing spans x 7-18, y 3-18; this moves its middle (12.5, 10.5) onto the middle of the 24x24 box so it sits in the centre of the pulse ring. */}
+            <g transform="translate(-0.5 1.5)">
+              <path d="M8 3v3M16 3v3M7 6h10v5l-2 2H9l-2-2V6Z" />
+              <path d="M10 9v1M14 9v1M12 13v2a3 3 0 0 0 6 0v-1" />
+            </g>
           </svg>
         </span>
         <span className="status-label">{statusText}</span>
