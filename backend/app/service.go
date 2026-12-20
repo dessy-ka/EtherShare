@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -563,15 +564,6 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		cancel()
 	}()
 
-	// Enforce configured max concurrent transfers
-	select {
-	case s.sendSem <- struct{}{}:
-		defer func() { <-s.sendSem }()
-	case <-txCtx.Done():
-		s.handleOutboundInterruption(t.ID, runID, txCtx.Err())
-		return
-	}
-
 	adapter := s.networkMgr.GetSelectedAdapter()
 	if adapter == nil {
 		s.failTransfer(t.ID, network.ErrNoEthernetAdapter.Error())
@@ -652,6 +644,27 @@ func (s *Service) executeOutboundTransfer(t *transfer.Transfer, peer discovery.P
 		s.activeSessions[t.ID] = sess
 	}
 	s.mu.Unlock()
+
+	// Offers are sent without holding a slot, so every pending request reaches
+	// the receiver. The configured limit applies to transfers actually moving
+	// data, so the slot is taken once the receiver has approved.
+	select {
+	case s.sendSem <- struct{}{}:
+	default:
+		// Approved but queued behind running transfers: keep the receiver's idle
+		// timer from expiring while we wait.
+		hbCtx, stopHB := context.WithCancel(txCtx)
+		sess.StartHeartbeat(hbCtx, 15*time.Second)
+		select {
+		case s.sendSem <- struct{}{}:
+			stopHB()
+		case <-txCtx.Done():
+			stopHB()
+			s.handleOutboundInterruption(t.ID, runID, txCtx.Err())
+			return
+		}
+	}
+	defer func() { <-s.sendSem }()
 
 	_ = s.transferQueue.UpdateState(t.ID, transfer.StateActive, "")
 	_ = s.transferStore.UpdateTransferStatus(t.ID, string(transfer.StateActive), 0)
@@ -1132,6 +1145,13 @@ func (s *Service) GetIncomingRequests() []*IncomingRequest {
 	for _, r := range s.incomingReqs {
 		out = append(out, r)
 	}
+	// Map order is random; keep the queue first-in, first-out so the front card is stable.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].ReceivedAt.Equal(out[j].ReceivedAt) {
+			return out[i].TransferID < out[j].TransferID
+		}
+		return out[i].ReceivedAt.Before(out[j].ReceivedAt)
+	})
 	return out
 }
 
