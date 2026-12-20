@@ -68,7 +68,8 @@ Section "Install"
 SectionEnd
 
 # Uninstalling removes the program and shortcuts. It then asks whether to also delete the
-# app's own data (settings, paired devices, history and unfinished downloads). Files you
+# app's own data (settings, paired devices, history, unfinished downloads and the window's
+# cache). Files you
 # have received are never deleted. Answering No keeps everything, so a reinstall or update
 # does not lose your paired devices.
 #
@@ -96,5 +97,8 @@ Section "Uninstall"
     # The app keeps its data per user in %APPDATA%\EtherShare (folder name set in backend/app).
     SetShellVarContext current
     RMDir /r "$APPDATA\EtherShare"
+    # The webview that draws the window keeps its cache and cookies in a folder named after
+    # the executable. It holds nothing worth keeping, and a reinstall recreates it.
+    RMDir /r "$APPDATA\${PRODUCT_EXECUTABLE}"
     keepdata:
 SectionEnd
