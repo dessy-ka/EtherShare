@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Monitor, Moon, Sun } from 'lucide-react';
+import { Check, ChevronDown, Monitor, Moon, Palette, Sun } from 'lucide-react';
 import type { Appearance } from '../pages/Settings';
 
 interface AppearanceDropdownProps {
   value: Appearance;
   onChange: (value: Appearance) => void;
+  /** An app colour is in use. The trigger then reads "Palette"; it is not a choice in the list. */
+  paletteActive?: boolean;
 }
 
 const options = [
@@ -13,14 +15,15 @@ const options = [
   { value: 'dark', label: 'Dark', Icon: Moon },
 ] as const;
 
-export const AppearanceDropdown: React.FC<AppearanceDropdownProps> = ({ value, onChange }) => {
+export const AppearanceDropdown: React.FC<AppearanceDropdownProps> = ({ value, onChange, paletteActive = false }) => {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(() => options.findIndex((option) => option.value === value));
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const selectedIndex = Math.max(0, options.findIndex((option) => option.value === value));
-  const selected = options[selectedIndex];
+  const selected = paletteActive ? { label: 'Palette', Icon: Palette } : options[selectedIndex];
+  const isSelected = (optionValue: Appearance) => !paletteActive && value === optionValue;
 
   useEffect(() => {
     if (open) optionRefs.current[activeIndex]?.focus();
@@ -111,7 +114,7 @@ export const AppearanceDropdown: React.FC<AppearanceDropdownProps> = ({ value, o
               type="button"
               className="appearance-option"
               role="option"
-              aria-selected={value === optionValue}
+              aria-selected={isSelected(optionValue)}
               tabIndex={activeIndex === index ? 0 : -1}
               onFocus={() => setActiveIndex(index)}
               onClick={() => choose(index)}
@@ -119,7 +122,7 @@ export const AppearanceDropdown: React.FC<AppearanceDropdownProps> = ({ value, o
             >
               <Icon size={17} strokeWidth={1.9} aria-hidden="true" />
               <span>{label}</span>
-              {value === optionValue && <Check className="appearance-option-check" size={16} aria-hidden="true" />}
+              {isSelected(optionValue) && <Check className="appearance-option-check" size={16} aria-hidden="true" />}
             </button>
           ))}
         </div>
