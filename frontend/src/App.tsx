@@ -433,6 +433,15 @@ export const App: React.FC = () => {
                 showToast(String(e));
               }
             }}
+            onClearHistory={async () => {
+              try {
+                await bridge.clearHistory();
+                setTransfers((await bridge.getActiveTransfers()) || []);
+                showToast('Transfer history cleared.');
+              } catch (e) {
+                showToast(String(e));
+              }
+            }}
             appearance={appearance}
             onChangeAppearance={handleChangeAppearance}
             themeMode={themeMode}

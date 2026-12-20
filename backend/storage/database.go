@@ -36,7 +36,7 @@ func NewDatabase(dbPath string, logger *slog.Logger) (*Database, error) {
 	// Single-writer pool avoids SQLITE_BUSY under concurrent goroutines
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`); err != nil {
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
@@ -156,6 +156,16 @@ func (d *Database) ensureTransferRetryColumns() error {
 		}
 	}
 	_, err = d.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_transfer_files_transfer_file_id ON transfer_files(transfer_id, file_id)`)
+	return err
+}
+
+// Compact rewrites the database file and truncates the write-ahead log so rows
+// that were deleted no longer sit in free pages or the WAL.
+func (d *Database) Compact() error {
+	if _, err := d.db.Exec(`VACUUM`); err != nil {
+		return err
+	}
+	_, err := d.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return err
 }
 

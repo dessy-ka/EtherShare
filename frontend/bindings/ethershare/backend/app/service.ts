@@ -41,6 +41,10 @@ export function CancelTransfer(transferID: string): $CancellablePromise<void> {
     return $Call.ByID(1280883035, transferID);
 }
 
+export function ClearHistory(): $CancellablePromise<void> {
+    return $Call.ByID(3899922589);
+}
+
 export function GeneratePairingCode(): $CancellablePromise<{ [_ in string]?: any } | null> {
     return $Call.ByID(3723115190);
 }

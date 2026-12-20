@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -250,6 +251,7 @@ func (s *Service) SetApp(app *application.App) {
 // Startup initializes networking, discovery, and the TCP listener.
 func (s *Service) Startup(ctx context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(ctx)
+	go s.runHistoryRetention(s.ctx)
 
 	if err := s.networkMgr.Initialize(s.ctx); err != nil {
 		s.recordError(err.Error())
@@ -1420,6 +1422,67 @@ func (s *Service) GetTransferHistory() ([]storage.TransferRecord, error) {
 	return s.transferStore.GetTransferHistory(100, 0)
 }
 
+// ClearHistory forgets every finished transfer: its record, file names and
+// paths are deleted and the database file is compacted so they are not left
+// behind in free pages. Running, paused and interrupted transfers are kept,
+// and no file on disk is touched.
+func (s *Service) ClearHistory() error {
+	ids, err := s.transferStore.ClearHistory()
+	s.transferQueue.RemoveFinished(ids)
+	if err != nil {
+		return err
+	}
+	return s.afterHistoryDelete(ids)
+}
+
+func (s *Service) afterHistoryDelete(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	s.emitEvent("transfer:updated", nil)
+	return s.db.Compact()
+}
+
+// historyRetentionDays is how long finished transfers are kept; 0 keeps them for good.
+func (s *Service) historyRetentionDays() int {
+	n, err := strconv.Atoi(s.settingsStore.GetWithDefault("history_retention_days", "0"))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// applyHistoryRetention deletes finished transfers older than the chosen period.
+func (s *Service) applyHistoryRetention() {
+	days := s.historyRetentionDays()
+	if days == 0 {
+		return
+	}
+	ids, err := s.transferStore.DeleteFinishedBefore(time.Now().AddDate(0, 0, -days))
+	s.transferQueue.RemoveFinished(ids)
+	if err != nil {
+		s.logger.Warn("history cleanup failed", "error", err)
+		return
+	}
+	if err := s.afterHistoryDelete(ids); err != nil {
+		s.logger.Warn("compact database after history cleanup failed", "error", err)
+	}
+}
+
+func (s *Service) runHistoryRetention(ctx context.Context) {
+	s.applyHistoryRetention()
+	t := time.NewTicker(6 * time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.applyHistoryRetention()
+		}
+	}
+}
+
 func (s *Service) GeneratePairingCode() (map[string]any, error) {
 	code, exp, err := s.securityMgr.GeneratePairingCode(s.settingsStore.GetPairingTimeout())
 	if err != nil {
@@ -1522,10 +1585,19 @@ func (s *Service) UpdateSetting(key, value string) error {
 		}
 		value = name
 	}
+	if key == "history_retention_days" {
+		switch value {
+		case "0", "1", "7", "30", "90":
+		default:
+			return fmt.Errorf("invalid history retention %q", value)
+		}
+	}
 	if err := s.settingsStore.Set(key, value); err != nil {
 		return err
 	}
 	switch key {
+	case "history_retention_days":
+		s.applyHistoryRetention()
 	case "device_name":
 		s.securityMgr.UpdateDisplayName(value)
 		s.discoveryEng.SetDeviceName(value)

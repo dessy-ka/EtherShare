@@ -145,8 +145,10 @@ func (s *TransferStore) UpdateTransferStatus(transferID, status string, transfer
 		status = "pending"
 	}
 	_, err := s.db.DB().Exec(`
-		UPDATE transfers SET status = ?, transferred_bytes = ?, error_message = NULL WHERE transfer_id = ?
-	`, status, transferredBytes, transferID)
+		UPDATE transfers SET status = ?, transferred_bytes = ?, error_message = NULL,
+			completed_at = CASE WHEN ? IN ('failed', 'cancelled') THEN CURRENT_TIMESTAMP ELSE completed_at END
+		WHERE transfer_id = ?
+	`, status, transferredBytes, status, transferID)
 	return err
 }
 
@@ -160,7 +162,7 @@ func (s *TransferStore) CompleteTransfer(transferID string) error {
 
 func (s *TransferStore) FailTransfer(transferID, errorMsg string) error {
 	_, err := s.db.DB().Exec(`
-		UPDATE transfers SET status = 'failed', error_message = ? WHERE transfer_id = ?
+		UPDATE transfers SET status = 'failed', error_message = ?, completed_at = CURRENT_TIMESTAMP WHERE transfer_id = ?
 	`, errorMsg, transferID)
 	return err
 }
@@ -230,7 +232,48 @@ func (s *TransferStore) GetTransferFiles(transferID string) ([]TransferFileRecor
 	return out, rows.Err()
 }
 
-func (s *TransferStore) ClearHistory() error {
-	_, err := s.db.DB().Exec(`DELETE FROM transfers WHERE status IN ('completed', 'failed', 'cancelled')`)
-	return err
+// finishedStates are transfers that are over for good. Paused and interrupted
+// transfers can still be resumed, so they are never treated as history.
+const finishedStates = `('completed', 'failed', 'cancelled')`
+
+// ClearHistory deletes every finished transfer (and, by cascade, its file
+// names and paths) and returns their IDs. Resumable and running transfers are kept.
+func (s *TransferStore) ClearHistory() ([]string, error) {
+	return s.deleteFinished(`SELECT transfer_id FROM transfers WHERE status IN `+finishedStates, nil)
+}
+
+// DeleteFinishedBefore deletes finished transfers that ended before cutoff.
+func (s *TransferStore) DeleteFinishedBefore(cutoff time.Time) ([]string, error) {
+	return s.deleteFinished(
+		`SELECT transfer_id FROM transfers
+		 WHERE status IN `+finishedStates+`
+		   AND datetime(COALESCE(completed_at, created_at)) < datetime(?)`,
+		[]any{cutoff.UTC().Format("2006-01-02 15:04:05")})
+}
+
+func (s *TransferStore) deleteFinished(selectIDs string, args []any) ([]string, error) {
+	rows, err := s.db.DB().Query(selectIDs, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		if _, err := s.db.DB().Exec(`DELETE FROM transfers WHERE transfer_id = ?`, id); err != nil {
+			return ids, err
+		}
+	}
+	return ids, nil
 }

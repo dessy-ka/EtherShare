@@ -83,6 +83,33 @@ func (q *Queue) Clear() {
 	q.order = nil
 }
 
+// RemoveFinished forgets the given transfers, but only those that are over
+// (completed, failed or cancelled), so a running or resumable one is never dropped.
+func (q *Queue) RemoveFinished(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(ids))
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, id := range ids {
+		if t, ok := q.transfers[id]; ok {
+			switch t.State {
+			case StateCompleted, StateFailed, StateCancelled:
+				delete(q.transfers, id)
+				drop[id] = struct{}{}
+			}
+		}
+	}
+	kept := q.order[:0]
+	for _, id := range q.order {
+		if _, gone := drop[id]; !gone {
+			kept = append(kept, id)
+		}
+	}
+	q.order = kept
+}
+
 // Get returns a transfer by ID.
 func (q *Queue) Get(id string) (*Transfer, bool) {
 	q.mu.RLock()

@@ -31,6 +31,7 @@ export const bridge = {
   cancelTransfer: (transferID: string) => call<void>('CancelTransfer', transferID),
   getActiveTransfers: () => call<Transfer[]>('GetActiveTransfers'),
   getTransferHistory: () => call<Transfer[]>('GetTransferHistory'),
+  clearHistory: () => call<void>('ClearHistory'),
   generatePairingCode: () => call<{ code: string; expires_at: string }>('GeneratePairingCode'),
   initiatePairing: (peerID: string, code: string) =>
     call<{ peer_id: string; peer_name: string; success: boolean }>('InitiatePairing', peerID, code),
