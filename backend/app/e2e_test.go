@@ -876,3 +876,52 @@ func TestPauseAndCancelAreRefusedOnceTheTransferIsFinishing(t *testing.T) {
 		t.Fatal("a finishing transfer must not be marked as stopped")
 	}
 }
+
+// Pending approvals must not use up the sender's transfer slots: every offer
+// reaches the receiver, however many are waiting for an answer.
+func TestAllPendingOffersReachReceiverBeyondSendLimit(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, data := bigFile(t)
+	peer := receiver.securityMgr.GetIdentity().DeviceID
+
+	const n = 5 // well above the sender's limit of 2
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		id, err := sender.SendFiles(peer, []string{path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	eventually(t, "all offers to appear", func() bool { return len(receiver.GetIncomingRequests()) == n })
+
+	// The queue order is stable between reads and oldest first.
+	first := receiver.GetIncomingRequests()
+	for i := 0; i < 20; i++ {
+		again := receiver.GetIncomingRequests()
+		for j := range first {
+			if first[j].TransferID != again[j].TransferID {
+				t.Fatalf("request order changed between reads at position %d", j)
+			}
+		}
+	}
+	for j := 1; j < len(first); j++ {
+		if first[j].ReceivedAt.Before(first[j-1].ReceivedAt) {
+			t.Fatal("requests are not ordered oldest first")
+		}
+	}
+
+	// Approved transfers beyond the limit wait for a slot, then all complete.
+	for _, id := range ids {
+		accept(t, receiver, id)
+	}
+	eventually(t, "all transfers to complete", func() bool {
+		for _, id := range ids {
+			if status(sender, id) != "completed" || status(receiver, id) != "completed" {
+				return false
+			}
+		}
+		return true
+	})
+	_ = data
+}
