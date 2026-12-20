@@ -15,6 +15,7 @@ interface SettingsProps {
   onUpdateSetting: (key: string, value: string) => void;
   onChangeReceiveDir: () => void;
   onRevokeTrust: (deviceID: string) => void;
+  onClearHistory: () => Promise<void>;
   appearance: Appearance;
   onChangeAppearance: (val: Appearance) => void;
   themeMode: ThemeMode;
@@ -31,6 +32,7 @@ export const Settings: React.FC<SettingsProps> = ({
   onUpdateSetting,
   onChangeReceiveDir,
   onRevokeTrust,
+  onClearHistory,
   appearance,
   onChangeAppearance,
   themeMode,
@@ -51,6 +53,18 @@ export const Settings: React.FC<SettingsProps> = ({
       setNameDraft(savedName);
     } else if (next !== savedName) {
       onUpdateSetting('device_name', next);
+    }
+  };
+
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const clearHistory = async () => {
+    setClearing(true);
+    try {
+      await onClearHistory();
+    } finally {
+      setClearing(false);
+      setConfirmClear(false);
     }
   };
 
@@ -278,6 +292,51 @@ export const Settings: React.FC<SettingsProps> = ({
               <button type="button" className="secondary" onClick={onChangeReceiveDir}>
                 Change folder
               </button>
+            </div>
+
+            <div className="heading" style={{ marginTop: 'var(--space-6, 24px)' }}>
+              History &amp; privacy
+            </div>
+            <div className="settingrow">
+              <div>
+                <strong>Keep finished transfers</strong>
+                <small>Older entries, with their file names, are deleted automatically</small>
+              </div>
+              <select
+                className="setting-input"
+                aria-label="Keep finished transfers"
+                value={settings['history_retention_days'] || '0'}
+                onChange={(e) => onUpdateSetting('history_retention_days', e.target.value)}
+              >
+                <option value="0">Forever</option>
+                <option value="90">90 days</option>
+                <option value="30">30 days</option>
+                <option value="7">7 days</option>
+                <option value="1">1 day</option>
+              </select>
+            </div>
+            <div className="settingrow">
+              <div>
+                <strong>Clear transfer history</strong>
+                <small>
+                  Removes finished transfers and their file names from this app. Received files and
+                  running or paused transfers are not touched.
+                </small>
+              </div>
+              {confirmClear ? (
+                <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                  <button type="button" className="secondary" disabled={clearing} onClick={() => setConfirmClear(false)} style={{ whiteSpace: "nowrap" }}>
+                    Cancel
+                  </button>
+                  <button type="button" className="primary" disabled={clearing} onClick={() => void clearHistory()} style={{ whiteSpace: "nowrap" }}>
+                    {clearing ? 'Clearing…' : 'Clear now'}
+                  </button>
+                </div>
+              ) : (
+                <button type="button" className="secondary" onClick={() => setConfirmClear(true)}>
+                  Clear history
+                </button>
+              )}
             </div>
           </div>
         )}

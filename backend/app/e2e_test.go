@@ -925,3 +925,54 @@ func TestAllPendingOffersReachReceiverBeyondSendLimit(t *testing.T) {
 	})
 	_ = data
 }
+
+func TestClearHistoryRemovesFinishedTransfersEverywhere(t *testing.T) {
+	sender, receiver := pairedServices(t)
+	path, _ := bigFile(t)
+	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept(t, receiver, id)
+	eventually(t, "completion", func() bool {
+		return status(sender, id) == "completed" && status(receiver, id) == "completed"
+	})
+	for _, s := range []*Service{sender, receiver} {
+		if err := s.ClearHistory(); err != nil {
+			t.Fatal(err)
+		}
+		for _, tr := range s.GetActiveTransfers() {
+			if tr.ID == id {
+				t.Fatal("cleared transfer still listed")
+			}
+		}
+		if status(s, id) != "" {
+			t.Fatal("cleared transfer still in the database")
+		}
+	}
+	// The received file itself is never touched.
+	if len(receivedFile(t, receiver, "big.bin")) == 0 {
+		t.Fatal("received file was removed")
+	}
+}
+
+func TestHistoryRetentionSettingIsValidatedAndApplied(t *testing.T) {
+	s := newTestService(t)
+	if err := s.UpdateSetting("history_retention_days", "12"); err == nil {
+		t.Fatal("expected an invalid retention value to be refused")
+	}
+	if err := s.transferStore.CreateTransfer(storage.TransferRecord{TransferID: "old", SenderID: "a", ReceiverID: "b",
+		Direction: "send", Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().UTC().Add(-40 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+	if _, err := s.db.DB().Exec(`UPDATE transfers SET created_at = ?, completed_at = ? WHERE transfer_id = 'old'`, when, when); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSetting("history_retention_days", "30"); err != nil {
+		t.Fatal(err)
+	}
+	if status(s, "old") != "" {
+		t.Fatal("old transfer should have been removed when retention was set")
+	}
+}
