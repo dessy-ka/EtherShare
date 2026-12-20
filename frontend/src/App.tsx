@@ -9,6 +9,7 @@ import { Receive } from './pages/Receive';
 import { ReceivedFiles } from './pages/ReceivedFiles';
 import { Settings, type ColorTheme, type Appearance } from './pages/Settings';
 import { bridge } from './services/wailsBridge';
+import { mergeSelection, rejectionMessage } from './utils/selection';
 import type {
   IncomingRequest,
   NetworkStatus,
@@ -44,6 +45,24 @@ export const App: React.FC = () => {
 
   const showToast = useCallback((msg: string) => {
     toast(msg, { duration: 3000 });
+  }, []);
+
+  // Adds chosen items to the send list, refusing ones that would be sent twice. The latest
+  // list is kept in a ref so the toast is shown once, outside any state updater.
+  const selectedFilesRef = useRef<SelectedFileInfo[]>([]);
+  const addSelectedFiles = useCallback(
+    (incoming: SelectedFileInfo[]) => {
+      const { next, rejected } = mergeSelection(selectedFilesRef.current, incoming);
+      selectedFilesRef.current = next;
+      setSelectedFiles(next);
+      const msg = rejectionMessage(rejected);
+      if (msg) showToast(msg);
+    },
+    [showToast]
+  );
+  const replaceSelectedFiles = useCallback((next: SelectedFileInfo[]) => {
+    selectedFilesRef.current = next;
+    setSelectedFiles(next);
   }, []);
 
   // Which incoming request is being answered right now, so a double click can't send twice.
@@ -241,7 +260,7 @@ export const App: React.FC = () => {
       bridge.on('files:dropped', (raw) => {
         const dropped = raw as SelectedFileInfo[];
         if (dropped && dropped.length > 0) {
-          setSelectedFiles((prev) => [...prev, ...dropped]);
+          addSelectedFiles(dropped);
         }
       }),
     ];
@@ -249,7 +268,7 @@ export const App: React.FC = () => {
     return () => {
       unsubs.forEach((fn) => fn && fn());
     };
-  }, [refreshAll]);
+  }, [refreshAll, addSelectedFiles]);
 
   const activeNavSection: NavSection =
     page === 'transfers' ? 'send' : page === 'received' ? 'receive' : page;
@@ -258,7 +277,7 @@ export const App: React.FC = () => {
     try {
       const picked = await bridge.selectFiles();
       if (picked && picked.length > 0) {
-        setSelectedFiles((prev) => [...prev, ...picked]);
+        addSelectedFiles(picked);
       }
     } catch (e) {
       showToast(String(e));
@@ -269,7 +288,7 @@ export const App: React.FC = () => {
     try {
       const picked = await bridge.selectFolder();
       if (picked && picked.length > 0) {
-        setSelectedFiles((prev) => [...prev, ...picked]);
+        addSelectedFiles(picked);
       }
     } catch (e) {
       showToast(String(e));
@@ -284,7 +303,7 @@ export const App: React.FC = () => {
         selectedPeerID,
         selectedFiles.map((f) => f.path)
       );
-      setSelectedFiles([]);
+      replaceSelectedFiles([]);
       showToast('Transfer started.');
       const list = await bridge.getActiveTransfers();
       setTransfers(list || []);
@@ -354,9 +373,9 @@ export const App: React.FC = () => {
             onSelectPeer={setSelectedPeerID}
             onPairPeer={(p) => setPairingPeer(p)}
             selectedFiles={selectedFiles}
-            onAddFiles={(fs) => setSelectedFiles((prev) => [...prev, ...fs])}
-            onRemoveFile={(idx) => setSelectedFiles((prev) => prev.filter((_, i) => i !== idx))}
-            onClearFiles={() => setSelectedFiles([])}
+            onAddFiles={addSelectedFiles}
+            onRemoveFile={(idx) => replaceSelectedFiles(selectedFilesRef.current.filter((_, i) => i !== idx))}
+            onClearFiles={() => replaceSelectedFiles([])}
             onBrowseFiles={handleBrowseFiles}
             onBrowseFolder={handleBrowseFolder}
             onSend={handleSend}
