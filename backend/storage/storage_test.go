@@ -19,7 +19,7 @@ func TestSQLiteStoresCRUD(t *testing.T) {
 	}
 
 	ds := NewDeviceStore(db)
-	if err := ds.AddTrustedDevice("peer-1", "PC-B", "fp-abc", "Office"); err != nil {
+	if err := ds.AddTrustedDevice("peer-1", "PC-B", "fp-abc"); err != nil {
 		t.Fatalf("AddTrustedDevice failed: %v", err)
 	}
 	if !ds.IsTrusted("peer-1") {
@@ -164,5 +164,40 @@ func TestMigrationDeduplicatesLegacyRetryRows(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Status != "completed" || got[0].DestPath != "C:/received/same.txt" {
 		t.Fatalf("migration did not retain the completed file row: %+v", got)
+	}
+}
+
+func TestOldDatabaseWithNicknameColumnIsUpgraded(t *testing.T) {
+	db, err := NewDatabase(filepath.Join(t.TempDir(), "old.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// A database created by an earlier version, with the nickname column and a trusted device.
+	if _, err := db.DB().Exec(`
+		CREATE TABLE devices (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT UNIQUE NOT NULL,
+			device_name TEXT NOT NULL, platform TEXT DEFAULT 'windows', public_key_fingerprint TEXT,
+			last_seen DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+		CREATE TABLE trusted_devices (id INTEGER PRIMARY KEY AUTOINCREMENT,
+			device_id TEXT UNIQUE NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+			trusted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, nickname TEXT,
+			auto_accept BOOLEAN DEFAULT 0, status TEXT DEFAULT 'active' CHECK(status IN ('active','revoked')));
+		INSERT INTO devices (device_id, device_name, public_key_fingerprint, last_seen) VALUES ('peer-1','PC-B','fp', CURRENT_TIMESTAMP);
+		INSERT INTO trusted_devices (device_id, nickname) VALUES ('peer-1','Office');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // twice: the upgrade must be safe to repeat
+		if err := db.Migrate(""); err != nil {
+			t.Fatalf("Migrate run %d: %v", i+1, err)
+		}
+	}
+	if _, err := db.DB().Exec(`SELECT nickname FROM trusted_devices`); err == nil {
+		t.Fatal("nickname column should have been dropped")
+	}
+	ds := NewDeviceStore(db)
+	got, err := ds.GetTrustedDevices()
+	if err != nil || len(got) != 1 || got[0].DeviceID != "peer-1" {
+		t.Fatalf("trusted device lost in upgrade: %v (%v)", got, err)
 	}
 }

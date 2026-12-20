@@ -23,7 +23,6 @@ type TrustedDevice struct {
 	DeviceName  string    `json:"device_name"`
 	Fingerprint string    `json:"fingerprint"`
 	TrustedAt   time.Time `json:"trusted_at"`
-	Nickname    string    `json:"nickname"`
 	AutoAccept  bool      `json:"auto_accept"`
 	Status      string    `json:"status"`
 }
@@ -93,7 +92,7 @@ func (s *DeviceStore) GetAllDevices() ([]Device, error) {
 	return out, rows.Err()
 }
 
-func (s *DeviceStore) AddTrustedDevice(deviceID, deviceName, fingerprint, nickname string) error {
+func (s *DeviceStore) AddTrustedDevice(deviceID, deviceName, fingerprint string) error {
 	if err := s.UpsertDevice(Device{
 		DeviceID:             deviceID,
 		DeviceName:           deviceName,
@@ -104,13 +103,12 @@ func (s *DeviceStore) AddTrustedDevice(deviceID, deviceName, fingerprint, nickna
 	}
 
 	_, err := s.db.DB().Exec(`
-		INSERT INTO trusted_devices (device_id, trusted_at, nickname, status)
-		VALUES (?, ?, ?, 'active')
+		INSERT INTO trusted_devices (device_id, trusted_at, status)
+		VALUES (?, ?, 'active')
 		ON CONFLICT(device_id) DO UPDATE SET
 			trusted_at = excluded.trusted_at,
-			nickname = COALESCE(NULLIF(excluded.nickname, ''), trusted_devices.nickname),
 			status = 'active'
-	`, deviceID, time.Now().UTC(), nickname)
+	`, deviceID, time.Now().UTC())
 	return err
 }
 
@@ -122,7 +120,7 @@ func (s *DeviceStore) RemoveTrustedDevice(deviceID string) error {
 func (s *DeviceStore) GetTrustedDevices() ([]TrustedDevice, error) {
 	rows, err := s.db.DB().Query(`
 		SELECT t.id, t.device_id, d.device_name, COALESCE(d.public_key_fingerprint,''),
-		       t.trusted_at, COALESCE(t.nickname,''), t.auto_accept, t.status
+		       t.trusted_at, t.auto_accept, t.status
 		FROM trusted_devices t
 		JOIN devices d ON d.device_id = t.device_id
 		WHERE t.status = 'active'
@@ -136,7 +134,7 @@ func (s *DeviceStore) GetTrustedDevices() ([]TrustedDevice, error) {
 	var out []TrustedDevice
 	for rows.Next() {
 		var td TrustedDevice
-		if err := rows.Scan(&td.ID, &td.DeviceID, &td.DeviceName, &td.Fingerprint, &td.TrustedAt, &td.Nickname, &td.AutoAccept, &td.Status); err != nil {
+		if err := rows.Scan(&td.ID, &td.DeviceID, &td.DeviceName, &td.Fingerprint, &td.TrustedAt, &td.AutoAccept, &td.Status); err != nil {
 			return nil, err
 		}
 		out = append(out, td)

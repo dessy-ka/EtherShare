@@ -56,6 +56,45 @@ func (d *Database) DB() *sql.DB {
 // Migrate executes all .sql files in migrationsDir in lexical order, or falls back
 // to the embedded baseline schema when running as a standalone executable.
 func (d *Database) Migrate(migrationsDir string) error {
+	if err := d.migrate(migrationsDir); err != nil {
+		return err
+	}
+	return d.dropTrustedNickname()
+}
+
+// dropTrustedNickname removes the unused nickname column that earlier versions
+// created, so existing databases match a fresh install.
+func (d *Database) dropTrustedNickname() error {
+	rows, err := d.db.Query(`PRAGMA table_info(trusted_devices)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "nickname" {
+			found = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if _, err := d.db.Exec(`ALTER TABLE trusted_devices DROP COLUMN nickname`); err != nil {
+		return fmt.Errorf("drop trusted_devices.nickname: %w", err)
+	}
+	return nil
+}
+
+func (d *Database) migrate(migrationsDir string) error {
 	if migrationsDir != "" {
 		entries, err := os.ReadDir(migrationsDir)
 		if err == nil {
@@ -191,7 +230,6 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id TEXT UNIQUE NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
     trusted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    nickname TEXT,
     auto_accept BOOLEAN DEFAULT 0,
     status TEXT DEFAULT 'active' CHECK(status IN ('active', 'revoked'))
 );

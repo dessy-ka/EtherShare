@@ -28,7 +28,6 @@ export interface TrustedDevice {
     "device_name": string;
     "fingerprint": string;
     "trusted_at": string;
-    "nickname": string;
     "auto_accept": boolean;
     "status": string;
 }
