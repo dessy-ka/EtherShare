@@ -270,14 +270,14 @@ export const Send: React.FC<SendProps> = ({
             )}
           </div>
 
-          <div className="transferhead" style={{ marginTop: 12 }}>
-            <span className="muted">
+          <div style={{ marginTop: 12 }}>
+            <div className="muted">
               {selectedFiles.length > 0
                 ? `${selectedFiles.length} item(s) selected · ${formatBytes(totalSize)}`
                 : 'No files selected'}
-            </span>
+            </div>
             {selectedFiles.length > 0 && (
-              <button type="button" className="linkbutton" onClick={onClearFiles}>
+              <button type="button" className="linkbutton" style={{ marginTop: 4, marginLeft: -5 }} onClick={onClearFiles}>
                 Clear selection
               </button>
             )}
