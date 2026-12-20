@@ -477,7 +477,6 @@ export const App: React.FC = () => {
             background: 'var(--toast-surface)',
             color: 'var(--toast-text)',
             border: '1px solid var(--toast-border)',
-            borderLeft: '4px solid var(--accent)',
             borderRadius: '12px',
             padding: '12px 15px',
             fontSize: 'var(--text-sm)',
