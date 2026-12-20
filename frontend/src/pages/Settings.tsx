@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import type { NetworkStatus, TrustedDevice } from '../types/ethershare';
 import { DiagnosticsPanel } from '../components/DiagnosticsPanel';
 import { AppearanceDropdown } from '../components/AppearanceDropdown';
+import { SelectDropdown } from '../components/SelectDropdown';
 import { HardDrive, Info, Laptop, Network, SlidersHorizontal } from 'lucide-react';
 
 export type Appearance = 'system' | 'light' | 'dark';
@@ -22,6 +23,14 @@ interface SettingsProps {
   colorTheme: ColorTheme;
   onChangeColorTheme: (val: ColorTheme) => void;
 }
+
+const RETENTION_OPTIONS = [
+  { value: '0', label: 'Forever' },
+  { value: '90', label: '90 days' },
+  { value: '30', label: '30 days' },
+  { value: '7', label: '7 days' },
+  { value: '1', label: '1 day' },
+];
 
 type SettingsTab = 'general' | 'network' | 'devices' | 'storage' | 'about';
 
@@ -302,18 +311,12 @@ export const Settings: React.FC<SettingsProps> = ({
                 <strong>Keep finished transfers</strong>
                 <small>Older entries, with their file names, are deleted automatically</small>
               </div>
-              <select
-                className="setting-input"
-                aria-label="Keep finished transfers"
+              <SelectDropdown
+                ariaLabel="Keep finished transfers"
                 value={settings['history_retention_days'] || '0'}
-                onChange={(e) => onUpdateSetting('history_retention_days', e.target.value)}
-              >
-                <option value="0">Forever</option>
-                <option value="90">90 days</option>
-                <option value="30">30 days</option>
-                <option value="7">7 days</option>
-                <option value="1">1 day</option>
-              </select>
+                options={RETENTION_OPTIONS}
+                onChange={(v) => onUpdateSetting('history_retention_days', v)}
+              />
             </div>
             <div className="settingrow">
               <div>
