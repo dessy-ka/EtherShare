@@ -795,7 +795,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				s.logger.Warn("pairing failed", "remote", remoteHost, "error", err)
 				return
 			}
-			_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
+			_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint)
 			s.emitEvent("peer:paired", res)
 			return
 
@@ -1537,7 +1537,7 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 	if err != nil {
 		return nil, err
 	}
-	_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint, "")
+	_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint)
 	return res, nil
 }
 

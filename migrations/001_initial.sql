@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS trusted_devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id TEXT UNIQUE NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
     trusted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    nickname TEXT,
     auto_accept BOOLEAN DEFAULT 0,
     status TEXT DEFAULT 'active' CHECK(status IN ('active', 'revoked'))
 );
