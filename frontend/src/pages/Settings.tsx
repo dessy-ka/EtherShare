@@ -173,7 +173,7 @@ export const Settings: React.FC<SettingsProps> = ({
                 <strong>Appearance</strong>
                 <small>{themeMode === 'classic' ? 'Original light/dark appearance' : 'Select to return to original light/dark'}</small>
               </div>
-              <AppearanceDropdown value={appearance} onChange={onChangeAppearance} />
+              <AppearanceDropdown value={appearance} onChange={onChangeAppearance} paletteActive={themeMode === 'palette'} />
             </div>
             <div className="settingrow accent-setting">
               <div>
