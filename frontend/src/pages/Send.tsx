@@ -276,31 +276,32 @@ export const Send: React.FC<SendProps> = ({
                 ? `${selectedFiles.length} item(s) selected · ${formatBytes(totalSize)}`
                 : 'No files selected'}
             </div>
-            {selectedFiles.length > 0 && (
-              <button type="button" className="linkbutton" style={{ marginTop: 4, marginLeft: -5 }} onClick={onClearFiles}>
-                Clear selection
-              </button>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
-            <button
-              type="button"
-              className="primary"
-              disabled={
-                sending ||
-                selectedFiles.length === 0 ||
-                !selectedPeerID ||
-                peers.find((p) => p.device_id === selectedPeerID)?.state === 'offline'
-              }
-              onClick={onSend}
-            >
-              {sending ? (
-                'Preparing transfer\u2026'
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginTop: 8 }}>
+              {selectedFiles.length > 0 ? (
+                <button type="button" className="linkbutton" style={{ marginLeft: -5 }} onClick={onClearFiles}>
+                  Clear selection
+                </button>
               ) : (
-                <>Send files <ArrowRight size={16} aria-hidden="true" /></>
+                <span />
               )}
-            </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  sending ||
+                  selectedFiles.length === 0 ||
+                  !selectedPeerID ||
+                  peers.find((p) => p.device_id === selectedPeerID)?.state === 'offline'
+                }
+                onClick={onSend}
+              >
+                {sending ? (
+                  'Preparing transfer\u2026'
+                ) : (
+                  <>Send files <ArrowRight size={16} aria-hidden="true" /></>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </div>
