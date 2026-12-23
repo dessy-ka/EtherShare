@@ -110,6 +110,7 @@ type Service struct {
 	inboundRuns    map[string]*inboundRun
 	runDone        map[string]chan struct{} // closed when the latest outbound run of a transfer has fully ended
 	sendDelay      time.Duration            // tests only: pause this long after every 4 MiB sent
+	noCancelNotice bool                     // tests only: do not tell the peer about a cancel (simulates it being unreachable)
 	recentErrors   []string
 }
 
@@ -803,6 +804,10 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			s.handleResumeRequest(sess, frame)
 			return
 
+		case protocol.MsgTransferCancel:
+			s.handleCancelNotice(sess, frame)
+			return
+
 		case protocol.MsgFileOffer:
 			certFP, fpErr := sess.PeerCertFingerprint()
 			if fpErr != nil || !s.securityMgr.IsTrusted(certFP) {
@@ -1337,7 +1342,12 @@ func (s *Service) CancelTransfer(transferID string) error {
 			return fmt.Errorf("persist cancelled transfer: %w", uerr)
 		}
 		files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
+		go s.notifyPeerCancelled(rec.SenderID, transferID)
 		return nil
+	}
+	peerID := ""
+	if t, ok := s.transferQueue.Get(transferID); ok {
+		peerID = t.PeerID
 	}
 	s.mu.Lock()
 	delete(s.pausedIDs, transferID)
@@ -1346,11 +1356,17 @@ func (s *Service) CancelTransfer(transferID string) error {
 	cancel := s.activeCancels[transferID]
 	sess := s.activeSessions[transferID]
 	s.mu.Unlock()
+	delivered := false
 	if sess != nil {
 		cancelFrame, err := protocol.NewJSONFrame(protocol.MsgTransferCancel, transferID, protocol.TransferStatusMessage{TransferID: transferID, Status: string(transfer.StateCancelled)})
 		if err == nil {
-			_ = sess.Send(cancelFrame)
+			delivered = sess.Send(cancelFrame) == nil
 		}
+	}
+	if !delivered && peerID != "" {
+		// Paused or interrupted: no working connection is open (a paused run can still
+		// hold its closing one), so tell the other computer separately.
+		go s.notifyPeerCancelled(peerID, transferID)
 	}
 	if err := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); err != nil {
 		return fmt.Errorf("persist cancelled transfer: %w", err)
@@ -1960,38 +1976,51 @@ func resumableReceiveStatus(state string) bool {
 
 // requestSenderResume asks the sending computer to resume a transfer this side
 // paused. The sender re-offers it and consumeResumeRequest lets it through.
-func (s *Service) requestSenderResume(id, peerID, peerName, state string) error {
-	if !resumableReceiveStatus(state) {
-		return fmt.Errorf("transfer is %s, not paused", state)
-	}
+// openControlSession connects to a peer for a short one-off message (a resume request or a
+// cancel notice) and completes TLS and HELLO. The caller closes the session and cancels ctx.
+func (s *Service) openControlSession(ctx context.Context, peerID, peerName string) (*connection.Session, error) {
 	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
 	if !ok || len(peer.Addresses) == 0 {
-		return fmt.Errorf("%s is not currently available", peerName)
+		return nil, fmt.Errorf("%s is not currently available", peerName)
 	}
 	adapter := s.networkMgr.GetSelectedAdapter()
 	if adapter == nil {
-		return network.ErrNoEthernetAdapter
+		return nil, network.ErrNoEthernetAdapter
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
-	defer cancel()
 	sess, _, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer sess.Close()
 	tlsCfg, err := s.securityMgr.GetTLSConfigForPeer(peer.DeviceID)
 	if err != nil {
-		return err
+		_ = sess.Close()
+		return nil, err
 	}
 	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
-		return fmt.Errorf("TLS handshake failed: %w", err)
+		_ = sess.Close()
+		return nil, fmt.Errorf("TLS handshake failed: %w", err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = sess.Conn().SetDeadline(deadline)
 	}
 	if err := s.exchangeHelloClient(sess); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	return sess, nil
+}
+
+func (s *Service) requestSenderResume(id, peerID, peerName, state string) error {
+	if !resumableReceiveStatus(state) {
+		return fmt.Errorf("transfer is %s, not paused", state)
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel()
+	sess, err := s.openControlSession(ctx, peerID, peerName)
+	if err != nil {
 		return err
 	}
+	defer sess.Close()
 
 	s.mu.Lock()
 	if s.resumeRequests == nil {
@@ -2020,6 +2049,11 @@ func (s *Service) requestSenderResume(id, peerID, peerName, state string) error 
 	if resp.MsgType != protocol.MsgTransferResume {
 		var msg protocol.TransferStatusMessage
 		_ = json.Unmarshal(resp.Payload, &msg)
+		if msg.Status == string(transfer.StateCancelled) {
+			// The sender cancelled while we were paused: follow it instead of showing an error.
+			s.applyPeerCancel(id, peerID)
+			return fail(fmt.Errorf("%s cancelled this transfer", peerName))
+		}
 		reason := msg.ErrorMessage
 		if reason == "" {
 			reason = "the sender declined to resume"
@@ -2041,6 +2075,14 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 			f, _ = protocol.NewJSONFrame(msgType, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{ErrorMessage: msg})
 		}
 		if f != nil {
+			_ = sess.Send(f)
+		}
+	}
+	replyCancelled := func() {
+		if f, _ := protocol.NewJSONFrame(protocol.MsgFileReject, protocol.ParseTransferID(frame.TransferID), protocol.TransferStatusMessage{
+			Status:       string(transfer.StateCancelled),
+			ErrorMessage: "the sender cancelled this transfer",
+		}); f != nil {
 			_ = sess.Send(f)
 		}
 	}
@@ -2071,6 +2113,9 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 			resumeErr = s.ResumeTransfer(msg.TransferID)
 		case transfer.StateInterrupted, transfer.StateFailed:
 			resumeErr = s.RetryTransfer(msg.TransferID)
+		case transfer.StateCancelled:
+			replyCancelled()
+			return
 		default:
 			reply(protocol.MsgFileReject, fmt.Sprintf("transfer is %s, not paused", state))
 			return
@@ -2082,6 +2127,10 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 			reply(protocol.MsgFileReject, "no such transfer to resume")
 			return
 		}
+		if rec.Status == string(transfer.StateCancelled) {
+			replyCancelled()
+			return
+		}
 		resumeErr = s.RetryTransfer(msg.TransferID)
 	}
 	if resumeErr != nil {
@@ -2089,6 +2138,100 @@ func (s *Service) handleResumeRequest(sess *connection.Session, frame *protocol.
 		return
 	}
 	reply(protocol.MsgTransferResume, "")
+}
+
+// notifyPeerCancelled tells the other computer that this side cancelled a transfer that has
+// no open connection (it was paused or interrupted). Best effort: if the peer is away it
+// finds out the next time it tries to resume.
+func (s *Service) notifyPeerCancelled(peerID, transferID string) {
+	if s.noCancelNotice {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	sess, err := s.openControlSession(ctx, peerID, peerID)
+	if err != nil {
+		s.logger.Debug("could not tell peer about cancel", "transfer", transferID, "error", err)
+		return
+	}
+	defer sess.Close()
+	f, err := protocol.NewJSONFrame(protocol.MsgTransferCancel, transferID, protocol.TransferStatusMessage{TransferID: transferID, Status: string(transfer.StateCancelled)})
+	if err != nil {
+		return
+	}
+	_ = sess.Send(f)
+}
+
+// handleCancelNotice runs when the other computer cancels a transfer that was paused or
+// interrupted (so no connection was open to carry the news). Only the authenticated peer
+// of that transfer may cancel it.
+func (s *Service) handleCancelNotice(sess *connection.Session, frame *protocol.Frame) {
+	certFP, err := sess.PeerCertFingerprint()
+	if err != nil || !s.securityMgr.IsTrusted(certFP) {
+		return
+	}
+	peers, err := s.securityMgr.GetTrustedPeers()
+	if err != nil {
+		return
+	}
+	authID := trustedDeviceIDForFingerprint(peers, certFP)
+	var msg protocol.TransferStatusMessage
+	if authID == "" || json.Unmarshal(frame.Payload, &msg) != nil || msg.TransferID == "" {
+		return
+	}
+	s.applyPeerCancel(msg.TransferID, authID)
+}
+
+// applyPeerCancel marks a stopped transfer cancelled because its other side cancelled it.
+// Running transfers are left alone: they hear about it on their open connection.
+func (s *Service) applyPeerCancel(transferID, peerID string) {
+	direction := ""
+	if t, ok := s.transferQueue.Get(transferID); ok {
+		if t.PeerID != peerID {
+			return
+		}
+		switch state, _ := s.transferQueue.State(transferID); state {
+		case transfer.StatePaused, transfer.StateInterrupted, transfer.StateFailed, transfer.StateQueued, transfer.StatePending:
+		default:
+			return
+		}
+		direction = t.Direction
+		_ = s.transferQueue.UpdateState(transferID, transfer.StateCancelled, "")
+	} else {
+		rec, err := s.transferStore.GetTransfer(transferID)
+		if err != nil || rec == nil {
+			return
+		}
+		other := rec.ReceiverID
+		if rec.Direction == "receive" {
+			other = rec.SenderID
+		}
+		switch rec.Status {
+		case "paused", "interrupted", "failed", "queued", "pending":
+		default:
+			return
+		}
+		if other != peerID {
+			return
+		}
+		direction = rec.Direction
+	}
+	if err := s.transferStore.UpdateTransferStatus(transferID, string(transfer.StateCancelled), 0); err != nil {
+		s.recordError("persist transfer state: " + err.Error())
+	}
+	s.mu.Lock()
+	delete(s.pausedIDs, transferID)
+	delete(s.pausedRunIDs, transferID)
+	delete(s.outboundJobs, transferID)
+	cancel := s.activeCancels[transferID]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if direction == "receive" {
+		files.RemoveTransferTemps(filepath.Join(s.dataDir, "tmp"), transferID)
+	}
+	s.emitEvent("transfer:cancelled", map[string]string{"transfer_id": transferID})
 }
 
 func preparePercent(done, total int64) float64 {

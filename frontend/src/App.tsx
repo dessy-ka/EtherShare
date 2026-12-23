@@ -254,8 +254,15 @@ export const App: React.FC = () => {
       bridge.on('transfer:paused', () => {
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
       }),
-      bridge.on('transfer:cancelled', () => {
-        bridge.getActiveTransfers().then((list) => setTransfers(list || []));
+      // Only emitted when the other computer cancelled (a local cancel refreshes by itself).
+      bridge.on('transfer:cancelled', (raw) => {
+        const id = (raw as { transfer_id?: string } | undefined)?.transfer_id;
+        bridge.getActiveTransfers().then((list) => {
+          const all = list || [];
+          setTransfers(all);
+          const peerName = all.find((t) => t.id === id)?.peer_name;
+          showToast(`${peerName || 'The other computer'} cancelled a transfer.`);
+        });
       }),
       bridge.on('files:dropped', (raw) => {
         const dropped = raw as SelectedFileInfo[];
@@ -268,7 +275,7 @@ export const App: React.FC = () => {
     return () => {
       unsubs.forEach((fn) => fn && fn());
     };
-  }, [refreshAll, addSelectedFiles]);
+  }, [refreshAll, addSelectedFiles, showToast]);
 
   const activeNavSection: NavSection =
     page === 'transfers' ? 'send' : page === 'received' ? 'receive' : page;

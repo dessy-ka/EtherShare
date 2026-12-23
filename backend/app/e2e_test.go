@@ -295,21 +295,54 @@ func TestReceiverCancelStopsBothSides(t *testing.T) {
 	}
 }
 
-func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
-	sender, receiver := pairedServices(t)
-	path, _ := bigFile(t)
-	id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
-	if err != nil {
-		t.Fatal(err)
+// A cancel made while the transfer is paused (no connection open) must still reach the
+// other computer, so both sides show it cancelled at once.
+func TestCancelWhilePausedReachesTheOtherSide(t *testing.T) {
+	for _, who := range []string{"receiver", "sender"} {
+		t.Run(who+" pauses then cancels", func(t *testing.T) {
+			sender, receiver := pairedServices(t)
+			path, _ := bigFile(t)
+			id, err := sender.SendFiles(receiver.securityMgr.GetIdentity().DeviceID, []string{path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			accept(t, receiver, id)
+			eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) }, func() string { return dumpState(sender, receiver, id) })
+			actor := receiver
+			if who == "sender" {
+				actor = sender
+			}
+			if err := actor.PauseTransfer(id); err != nil {
+				t.Fatal(err)
+			}
+			waitBothPaused(t, sender, receiver, id)
+			if err := actor.CancelTransfer(id); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "both sides to show cancelled", func() bool {
+				return status(sender, id) == "cancelled" && status(receiver, id) == "cancelled"
+			}, func() string { return dumpState(sender, receiver, id) })
+			for _, s := range []*Service{sender, receiver} {
+				if st, _ := s.transferQueue.State(id); st != "cancelled" {
+					t.Fatalf("in-memory state = %q, want cancelled", st)
+				}
+			}
+			if left, _ := os.ReadDir(filepath.Join(receiver.dataDir, "tmp")); len(left) != 0 {
+				t.Fatalf("%d temp files left behind", len(left))
+			}
+		})
 	}
-	accept(t, receiver, id)
-	eventually(t, "streaming with data on disk", func() bool { return streaming(receiver, id) && hasPartial(receiver) }, func() string { return dumpState(sender, receiver, id) })
-	if err := receiver.PauseTransfer(id); err != nil {
-		t.Fatal(err)
-	}
-	waitBothPaused(t, sender, receiver, id)
+}
+
+// If the cancel notice never arrives (peer unreachable), resuming must still end cleanly.
+func TestSenderResumeAfterLostReceiverCancelNotice(t *testing.T) {
+	sender, receiver, id, _ := pausedPair(t)
+	receiver.noCancelNotice = true
 	if err := receiver.CancelTransfer(id); err != nil {
 		t.Fatal(err)
+	}
+	if status(sender, id) == "cancelled" {
+		t.Fatal("sender should not know yet")
 	}
 	if err := sender.ResumeTransfer(id); err != nil {
 		t.Fatal(err)
@@ -323,6 +356,37 @@ func TestCancelWhilePausedIsRefusedOnResume(t *testing.T) {
 	receiver.mu.RUnlock()
 	if prompted {
 		t.Fatal("receiver prompted the user for a cancelled transfer")
+	}
+}
+
+func TestReceiverResumeAfterLostSenderCancelNotice(t *testing.T) {
+	sender, receiver, id, _ := pausedPair(t)
+	sender.noCancelNotice = true
+	if err := sender.CancelTransfer(id); err != nil {
+		t.Fatal(err)
+	}
+	if status(receiver, id) == "cancelled" {
+		t.Fatal("receiver should not know yet")
+	}
+	err := receiver.ResumeTransfer(id)
+	if err == nil || !strings.Contains(err.Error(), "cancelled this transfer") {
+		t.Fatalf("want a clear 'cancelled this transfer' message, got %v", err)
+	}
+	if strings.Contains(err.Error(), "not paused") {
+		t.Fatalf("message must not say 'not paused': %v", err)
+	}
+	if status(receiver, id) != "cancelled" {
+		t.Fatalf("receiver should now show cancelled, got %s", status(receiver, id))
+	}
+}
+
+// Only the real other side of a transfer may cancel it by notice.
+func TestCancelNoticeFromAnotherPeerIsIgnored(t *testing.T) {
+	sender, receiver, id, _ := pausedPair(t)
+	receiver.applyPeerCancel(id, "some-other-device")
+	sender.applyPeerCancel(id, "some-other-device")
+	if status(sender, id) != "paused" || status(receiver, id) != "paused" {
+		t.Fatalf("a stranger cancelled the transfer: sender=%s receiver=%s", status(sender, id), status(receiver, id))
 	}
 }
 
