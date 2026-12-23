@@ -108,9 +108,15 @@ type Service struct {
 	pausedRunIDs   map[string]uint64
 	outboundJobs   map[string]*outboundJob
 	inboundRuns    map[string]*inboundRun
-	runDone        map[string]chan struct{} // closed when the latest outbound run of a transfer has fully ended
-	sendDelay      time.Duration            // tests only: pause this long after every 4 MiB sent
-	noCancelNotice bool                     // tests only: do not tell the peer about a cancel (simulates it being unreachable)
+	runDone        map[string]chan struct{}    // closed when the latest outbound run of a transfer has fully ended
+	sendDelay      time.Duration               // tests only: pause this long after every 4 MiB sent
+	eventHook      func(name string, data any) // tests only: sees every emitted event
+	pairMu         sync.Mutex
+	pairPeer       string               // device this computer is pairing with right now
+	pairMode       string               // "show" (we display the code) or "enter" (the user types it)
+	pairUntil      time.Time            // when the current pairing attempt lapses
+	pairDeclined   map[string]time.Time // devices whose invites the user dismissed, until when
+	noCancelNotice bool                 // tests only: do not tell the peer about a cancel (simulates it being unreachable)
 	recentErrors   []string
 }
 
@@ -779,6 +785,49 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			}
 			continue
 
+		case protocol.MsgPairInvite:
+			certFP, fpErr := sess.PeerCertFingerprint()
+			if fpErr != nil {
+				s.logger.Warn("pair invite rejected: missing TLS peer certificate", "error", fpErr)
+				return
+			}
+			var invite protocol.PairInviteMessage
+			if err := json.Unmarshal(frame.Payload, &invite); err != nil {
+				return
+			}
+			if invite.DeviceID == "" || invite.Fingerprint == "" || invite.Fingerprint != certFP {
+				s.logger.Warn("pair invite rejected: certificate fingerprint mismatch")
+				return
+			}
+			replyInvite := func(status string) {
+				if f, err := protocol.NewJSONFrame(protocol.MsgPairInvite, "", protocol.PairInviteReply{Status: status}); err == nil {
+					_ = sess.Send(f)
+				}
+			}
+			// Only a device this computer currently sees, connecting from the address it
+			// announced, may open the dialog. The name shown is the one from the device list.
+			peer, known := s.discoveryEng.GetRegistry().Get(invite.DeviceID)
+			if !known || !hasAddress(peer.Addresses, remoteHostWithoutPort(sess.Conn().RemoteAddr().String())) {
+				s.logger.Warn("pair invite ignored: sender is not a discovered device at that address", "device", invite.DeviceID)
+				replyInvite(protocol.PairInviteUnknown)
+				return
+			}
+			until := time.Now().Add(2 * time.Minute)
+			if exp, err := time.Parse(time.RFC3339, invite.ExpiresAt); err == nil && exp.After(time.Now()) && exp.Before(time.Now().Add(10*time.Minute)) {
+				until = exp
+			}
+			if status := s.beginIncomingPairing(peer.DeviceID, until); status != protocol.PairInviteOK {
+				replyInvite(status)
+				return
+			}
+			replyInvite(protocol.PairInviteOK)
+			s.emitEvent("peer:pair_invite", map[string]any{
+				"peer_id":    peer.DeviceID,
+				"peer_name":  peer.DeviceName,
+				"expires_at": until.Format(time.RFC3339),
+			})
+			return
+
 		case protocol.MsgPairRequest:
 			remoteHost := remoteHostWithoutPort(sess.Conn().RemoteAddr().String())
 			certFP, fpErr := sess.PeerCertFingerprint()
@@ -797,6 +846,7 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 				return
 			}
 			_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint)
+			s.endPairing()
 			s.emitEvent("peer:paired", res)
 			return
 
@@ -1510,6 +1560,164 @@ func (s *Service) GeneratePairingCode() (map[string]any, error) {
 	}, nil
 }
 
+// CancelPairing invalidates any active pairing code and forgets the pairing in progress.
+func (s *Service) CancelPairing() {
+	s.securityMgr.ClearPairingCode()
+	s.endPairing()
+}
+
+// DeclinePairing is called when the user dismisses a pairing invite. Further invites from
+// that device are answered "declined" for a while, so a sender that keeps regenerating its
+// code does not keep reopening the dialog.
+func (s *Service) DeclinePairing(peerID string) {
+	s.pairMu.Lock()
+	if s.pairDeclined == nil {
+		s.pairDeclined = map[string]time.Time{}
+	}
+	s.pairDeclined[peerID] = time.Now().Add(2 * time.Minute)
+	s.pairMu.Unlock()
+	s.endPairing()
+}
+
+// beginOutgoingPairing marks this computer as showing a code for peerID. It fails if it is
+// already pairing with someone else.
+func (s *Service) beginOutgoingPairing(peerID string, until time.Time) bool {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	if s.pairPeer != "" && time.Now().Before(s.pairUntil) && !(s.pairPeer == peerID && s.pairMode == "show") {
+		return false
+	}
+	s.pairPeer, s.pairMode, s.pairUntil = peerID, "show", until
+	return true
+}
+
+// beginIncomingPairing decides whether an invite from peerID may open the dialog.
+func (s *Service) beginIncomingPairing(peerID string, until time.Time) string {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	now := time.Now()
+	if t, ok := s.pairDeclined[peerID]; ok {
+		if now.Before(t) {
+			return protocol.PairInviteDeclined
+		}
+		delete(s.pairDeclined, peerID)
+	}
+	// A newer invite from the device we are already entering a code for just refreshes it.
+	if s.pairPeer != "" && now.Before(s.pairUntil) && !(s.pairPeer == peerID && s.pairMode == "enter") {
+		return protocol.PairInviteBusy
+	}
+	s.pairPeer, s.pairMode, s.pairUntil = peerID, "enter", until
+	return protocol.PairInviteOK
+}
+
+func (s *Service) endPairing() {
+	s.pairMu.Lock()
+	s.pairPeer, s.pairMode, s.pairUntil = "", "", time.Time{}
+	s.pairMu.Unlock()
+}
+
+func hasAddress(addrs []net.IP, host string) bool {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i] // drop the IPv6 zone
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, a := range addrs {
+		if a.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// StartPairing generates an 8-digit pairing code and sends a pair invite to the target peer
+// so their UI opens in "Enter code" mode. The peer answers the invite; if it is busy,
+// declined, or does not know this device, the code is cancelled and the error says why.
+func (s *Service) StartPairing(peerID string) (map[string]any, error) {
+	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
+	if !ok || len(peer.Addresses) == 0 {
+		return nil, fmt.Errorf("peer %s is not available", peerID)
+	}
+	adapter := s.networkMgr.GetSelectedAdapter()
+	if adapter == nil {
+		return nil, network.ErrNoEthernetAdapter
+	}
+
+	timeout := s.settingsStore.GetPairingTimeout()
+	if !s.beginOutgoingPairing(peerID, time.Now().Add(timeout+5*time.Second)) {
+		return nil, errors.New("you are already pairing with another device. Finish or cancel that first")
+	}
+	fail := func(err error) (map[string]any, error) {
+		s.securityMgr.ClearPairingCode()
+		s.endPairing()
+		return nil, err
+	}
+
+	code, exp, err := s.securityMgr.GeneratePairingCode(timeout)
+	if err != nil {
+		return fail(err)
+	}
+	expiresAt := exp.Format(time.RFC3339)
+
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+
+	sess, _, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
+	if err != nil {
+		return fail(fmt.Errorf("could not reach %s: %w", peer.DeviceName, err))
+	}
+	defer sess.Close()
+
+	tlsCfg, err := s.securityMgr.GetTLSConfig(false)
+	if err != nil {
+		return fail(err)
+	}
+	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
+		return fail(err)
+	}
+	if err := s.exchangeHelloClient(sess); err != nil {
+		return fail(err)
+	}
+
+	id := s.securityMgr.GetIdentity()
+	inviteFrame, err := protocol.NewJSONFrame(protocol.MsgPairInvite, "", protocol.PairInviteMessage{
+		DeviceID:    id.DeviceID,
+		DeviceName:  id.DisplayName,
+		Fingerprint: id.Fingerprint,
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if err := sess.Send(inviteFrame); err != nil {
+		return fail(fmt.Errorf("could not notify %s: %w", peer.DeviceName, err))
+	}
+
+	// Wait briefly for the answer. A version that does not answer invites is treated as
+	// "carry on", since it cannot say no.
+	_ = sess.Conn().SetReadDeadline(time.Now().Add(3 * time.Second))
+	if reply, rerr := sess.Receive(); rerr == nil && reply.MsgType == protocol.MsgPairInvite {
+		var r protocol.PairInviteReply
+		if json.Unmarshal(reply.Payload, &r) == nil {
+			switch r.Status {
+			case protocol.PairInviteBusy:
+				return fail(fmt.Errorf("%s is pairing with another device right now. Try again in a minute", peer.DeviceName))
+			case protocol.PairInviteDeclined:
+				return fail(fmt.Errorf("%s declined the pairing request", peer.DeviceName))
+			case protocol.PairInviteUnknown:
+				return fail(fmt.Errorf("%s does not recognise this device yet. Check that both computers can see each other", peer.DeviceName))
+			}
+		}
+	}
+
+	return map[string]any{
+		"code":       code,
+		"expires_at": expiresAt,
+	}, nil
+}
+
 func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult, error) {
 	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
 	if !ok || len(peer.Addresses) == 0 {
@@ -1554,6 +1762,7 @@ func (s *Service) InitiatePairing(peerID, code string) (*security.PairingResult,
 		return nil, err
 	}
 	_ = s.deviceStore.AddTrustedDevice(res.PeerID, res.PeerName, res.PeerFingerprint)
+	s.endPairing()
 	return res, nil
 }
 
@@ -1784,6 +1993,9 @@ func (s *Service) emitEvent(name string, data any) {
 		} else {
 			data = transfer.Snapshot(t)
 		}
+	}
+	if s.eventHook != nil {
+		s.eventHook(name, data)
 	}
 	if s.app != nil {
 		s.app.Event.Emit(name, data)

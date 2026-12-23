@@ -155,6 +155,11 @@ func (m *Manager) GeneratePairingCode(timeout time.Duration) (string, time.Time,
 	return m.pairing.GenerateCode(timeout)
 }
 
+// ClearPairingCode invalidates any active pairing code immediately.
+func (m *Manager) ClearPairingCode() {
+	m.pairing.ClearCode()
+}
+
 // ErrPairingIdentityMismatch means the fingerprint claimed during pairing is not the
 // one in the peer's TLS certificate; nothing is pinned in that case.
 var ErrPairingIdentityMismatch = errors.New("pairing identity does not match TLS certificate")

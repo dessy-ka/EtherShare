@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Toaster, ToastBar, toast } from 'react-hot-toast';
 import { Sidebar, type NavSection } from './components/Sidebar';
-import { PairingDialog } from './components/PairingDialog';
+import { PairingDialog, type PairingSession } from './components/PairingDialog';
 import { CompletionModal } from './components/CompletionModal';
 import { Send } from './pages/Send';
 import { AllTransfers } from './pages/AllTransfers';
@@ -10,6 +10,7 @@ import { ReceivedFiles } from './pages/ReceivedFiles';
 import { Settings, type ColorTheme, type Appearance } from './pages/Settings';
 import { bridge } from './services/wailsBridge';
 import { mergeSelection, rejectionMessage } from './utils/selection';
+import { errorText } from './utils/errors';
 import type {
   IncomingRequest,
   NetworkStatus,
@@ -36,7 +37,7 @@ export const App: React.FC = () => {
   const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
   const [settings, setSettings] = useState<Record<string, string>>({});
 
-  const [pairingPeer, setPairingPeer] = useState<PeerEndpoint | null>(null);
+  const [pairingSession, setPairingSession] = useState<PairingSession | null>(null);
   const [completionMsg, setCompletionMsg] = useState('');
   const [showCompletion, setShowCompletion] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>('system');
@@ -137,8 +138,21 @@ export const App: React.FC = () => {
 
   const selectedPeerRef = useRef(selectedPeerID);
   selectedPeerRef.current = selectedPeerID;
-  const pairingPeerRef = useRef<PeerEndpoint | null>(null);
-  pairingPeerRef.current = pairingPeer;
+  const pairingSessionRef = useRef<PairingSession | null>(null);
+  pairingSessionRef.current = pairingSession;
+
+  // However a pairing dialog goes away (Cancel, Escape, backdrop, success, being replaced),
+  // the code it was showing must stop working and the backend must stop waiting on it.
+  const pairingPeerID = pairingSession?.peer.device_id;
+  const pairingMode = pairingSession?.mode;
+  useEffect(() => {
+    if (!pairingPeerID) return;
+    return () => {
+      void bridge.cancelPairing().catch(() => undefined);
+    };
+  }, [pairingPeerID, pairingMode]);
+  const peersRef = useRef<PeerEndpoint[]>([]);
+  peersRef.current = peers;
 
   const refreshAll = useCallback(async () => {
     try {
@@ -243,10 +257,44 @@ export const App: React.FC = () => {
         if (msg) toast(`Transfer failed: ${msg}`, { duration: 5000 });
         bridge.getActiveTransfers().then((list) => setTransfers(list || []));
       }),
+      bridge.on('peer:pair_invite', (raw) => {
+        const invite = raw as { peer_id?: string; peer_name?: string; expires_at?: string } | undefined;
+        if (!invite?.peer_id) return;
+        const known = peersRef.current.find((p) => p.device_id === invite.peer_id);
+        const peer: PeerEndpoint = known || {
+          device_id: invite.peer_id,
+          device_name: invite.peer_name || invite.peer_id,
+          addresses: [],
+          port: 0,
+          protocol_version: 1,
+          sources: [],
+          interface_index: 0,
+          last_seen: new Date().toISOString(),
+          state: 'available',
+          trusted: false,
+        };
+        const open = pairingSessionRef.current;
+        if (open) {
+          // One pairing dialog at a time. The same computer sending a fresh invite
+          // (its code expired and was regenerated) refreshes the open dialog; any
+          // other invite is ignored, the backend has already told that computer we are busy.
+          if (open.mode === 'enter' && open.peer.device_id === invite.peer_id) {
+            setPairingSession({ ...open, expiresAt: invite.expires_at });
+          }
+          return;
+        }
+        setPairingSession({
+          peer,
+          mode: 'enter',
+          expiresAt: invite.expires_at,
+        });
+      }),
       bridge.on('peer:paired', (raw) => {
-        const paired = raw as { peer_id?: string } | undefined;
-        if (paired?.peer_id && pairingPeerRef.current?.device_id === paired.peer_id) {
-          setPairingPeer(null);
+        const paired = raw as { peer_id?: string; peer_name?: string } | undefined;
+        if (paired?.peer_id && pairingSessionRef.current?.peer.device_id === paired.peer_id) {
+          const name = paired.peer_name || pairingSessionRef.current.peer.device_name;
+          setPairingSession(null);
+          showToast(`Paired with ${name}.`);
         }
         bridge.getPeers().then((p) => setPeers(p || []));
         bridge.getTrustedDevices().then((d) => setTrustedDevices(d || []));
@@ -378,7 +426,19 @@ export const App: React.FC = () => {
             peers={peers}
             selectedPeerID={selectedPeerID}
             onSelectPeer={setSelectedPeerID}
-            onPairPeer={(p) => setPairingPeer(p)}
+            onPairPeer={async (p) => {
+              try {
+                const res = await bridge.startPairing(p.device_id);
+                setPairingSession({
+                  peer: p,
+                  mode: 'show',
+                  code: res.code,
+                  expiresAt: res.expires_at,
+                });
+              } catch (e) {
+                showToast(errorText(e));
+              }
+            }}
             selectedFiles={selectedFiles}
             onAddFiles={addSelectedFiles}
             onRemoveFile={(idx) => replaceSelectedFiles(selectedFilesRef.current.filter((_, i) => i !== idx))}
@@ -478,9 +538,23 @@ export const App: React.FC = () => {
       </main>
 
       <PairingDialog
-        key={pairingPeer?.device_id ?? 'none'}
-        peer={pairingPeer}
-        onClose={() => setPairingPeer(null)}
+        key={pairingSession ? `${pairingSession.peer.device_id}-${pairingSession.mode}` : 'none'}
+        session={pairingSession}
+        onClose={() => setPairingSession(null)}
+        onRegenerate={async (p) => {
+          try {
+            const res = await bridge.startPairing(p.device_id);
+            setPairingSession((cur) =>
+              cur && cur.peer.device_id === p.device_id && cur.mode === 'show'
+                ? { ...cur, code: res.code, expiresAt: res.expires_at }
+                : cur
+            );
+          } catch (e) {
+            // The other computer is busy, declined, or gone: stop retrying and say why.
+            setPairingSession((cur) => (cur && cur.peer.device_id === p.device_id ? null : cur));
+            showToast(errorText(e));
+          }
+        }}
         onPaired={(name) => {
           showToast(`Paired with ${name}.`);
           refreshAll();
