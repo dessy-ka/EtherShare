@@ -779,6 +779,27 @@ func (s *Service) handleInboundSession(sess *connection.Session) {
 			}
 			continue
 
+		case protocol.MsgPairInvite:
+			certFP, fpErr := sess.PeerCertFingerprint()
+			if fpErr != nil {
+				s.logger.Warn("pair invite rejected: missing TLS peer certificate", "error", fpErr)
+				return
+			}
+			var invite protocol.PairInviteMessage
+			if err := json.Unmarshal(frame.Payload, &invite); err != nil {
+				return
+			}
+			if invite.DeviceID == "" || invite.Fingerprint == "" || invite.Fingerprint != certFP {
+				s.logger.Warn("pair invite rejected: certificate fingerprint mismatch")
+				return
+			}
+			s.emitEvent("peer:pair_invite", map[string]any{
+				"peer_id":    invite.DeviceID,
+				"peer_name":  invite.DeviceName,
+				"expires_at": invite.ExpiresAt,
+			})
+			return
+
 		case protocol.MsgPairRequest:
 			remoteHost := remoteHostWithoutPort(sess.Conn().RemoteAddr().String())
 			certFP, fpErr := sess.PeerCertFingerprint()
@@ -1507,6 +1528,75 @@ func (s *Service) GeneratePairingCode() (map[string]any, error) {
 	return map[string]any{
 		"code":       code,
 		"expires_at": exp.Format(time.RFC3339),
+	}, nil
+}
+
+// CancelPairing invalidates any active pairing code.
+func (s *Service) CancelPairing() {
+	s.securityMgr.ClearPairingCode()
+}
+
+// StartPairing generates an 8-digit pairing code and sends a MsgPairInvite to the target peer
+// so their UI automatically opens in "Enter Code" mode.
+func (s *Service) StartPairing(peerID string) (map[string]any, error) {
+	peer, ok := s.discoveryEng.GetRegistry().Get(peerID)
+	if !ok || len(peer.Addresses) == 0 {
+		return nil, fmt.Errorf("peer %s is not available", peerID)
+	}
+	adapter := s.networkMgr.GetSelectedAdapter()
+	if adapter == nil {
+		return nil, network.ErrNoEthernetAdapter
+	}
+
+	code, exp, err := s.securityMgr.GeneratePairingCode(s.settingsStore.GetPairingTimeout())
+	if err != nil {
+		return nil, err
+	}
+	expiresAt := exp.Format(time.RFC3339)
+
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+
+	sess, _, err := s.connectToPeer(ctx, peer.Addresses, peer.Port, adapter.IPv6IfIndex)
+	if err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, fmt.Errorf("could not reach %s: %w", peer.DeviceName, err)
+	}
+	defer sess.Close()
+
+	tlsCfg, err := s.securityMgr.GetTLSConfig(false)
+	if err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, err
+	}
+	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, err
+	}
+	if err := s.exchangeHelloClient(sess); err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, err
+	}
+
+	id := s.securityMgr.GetIdentity()
+	inviteFrame, err := protocol.NewJSONFrame(protocol.MsgPairInvite, "", protocol.PairInviteMessage{
+		DeviceID:    id.DeviceID,
+		DeviceName:  id.DisplayName,
+		Fingerprint: id.Fingerprint,
+		ExpiresAt:   expiresAt,
+	})
+	if err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, err
+	}
+	if err := sess.Send(inviteFrame); err != nil {
+		s.securityMgr.ClearPairingCode()
+		return nil, fmt.Errorf("could not notify %s: %w", peer.DeviceName, err)
+	}
+
+	return map[string]any{
+		"code":       code,
+		"expires_at": expiresAt,
 	}, nil
 }
 

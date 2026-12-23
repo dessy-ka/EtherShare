@@ -33,6 +33,8 @@ export const bridge = {
   getTransferHistory: () => call<Transfer[]>('GetTransferHistory'),
   clearHistory: () => call<void>('ClearHistory'),
   generatePairingCode: () => call<{ code: string; expires_at: string }>('GeneratePairingCode'),
+  startPairing: (peerID: string) => call<{ code: string; expires_at: string }>('StartPairing', peerID),
+  cancelPairing: () => call<void>('CancelPairing'),
   initiatePairing: (peerID: string, code: string) =>
     call<{ peer_id: string; peer_name: string; success: boolean }>('InitiatePairing', peerID, code),
   getTrustedDevices: () => call<TrustedDevice[]>('GetTrustedDevices'),

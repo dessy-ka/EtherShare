@@ -6,6 +6,7 @@ const (
 	MsgPairRequest      uint8 = 0x02
 	MsgPairResponse     uint8 = 0x03
 	MsgSessionReady     uint8 = 0x04
+	MsgPairInvite       uint8 = 0x05
 	MsgFileOffer        uint8 = 0x10
 	MsgFileAccept       uint8 = 0x11
 	MsgFileReject       uint8 = 0x12
@@ -37,6 +38,15 @@ type PairMessage struct {
 	DeviceName   string `json:"device_name"`
 	Fingerprint  string `json:"fingerprint"`
 	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// PairInviteMessage notifies a peer that the sender opened a pairing session.
+// It never contains the pairing code itself.
+type PairInviteMessage struct {
+	DeviceID    string `json:"device_id"`
+	DeviceName  string `json:"device_name"`
+	Fingerprint string `json:"fingerprint"`
+	ExpiresAt   string `json:"expires_at"`
 }
 
 // ManifestEntry describes one file or directory in a transfer offer.

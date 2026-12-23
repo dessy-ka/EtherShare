@@ -48,7 +48,7 @@ func IsDataMessage(msgType uint8) bool {
 // IsKnownMessageType reports whether msgType is defined in LFTP v1.
 func IsKnownMessageType(msgType uint8) bool {
 	switch msgType {
-	case MsgHello, MsgPairRequest, MsgPairResponse, MsgSessionReady,
+	case MsgHello, MsgPairRequest, MsgPairResponse, MsgSessionReady, MsgPairInvite,
 		MsgFileOffer, MsgFileAccept, MsgFileReject,
 		MsgTransferStart, MsgFileData, MsgTransferPause,
 		MsgTransferResume, MsgTransferCancel, MsgTransferComplete,
