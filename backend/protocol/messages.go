@@ -49,6 +49,20 @@ type PairInviteMessage struct {
 	ExpiresAt   string `json:"expires_at"`
 }
 
+// Replies to a pair invite. The receiving computer answers every invite so the sender can
+// tell the user what happened instead of waiting on a dialog nobody will see.
+const (
+	PairInviteOK       = "ok"
+	PairInviteBusy     = "busy"     // already pairing with another device
+	PairInviteDeclined = "declined" // the user dismissed an earlier invite from this device
+	PairInviteUnknown  = "unknown"  // not a device this computer currently sees
+)
+
+// PairInviteReply is sent back over the same connection, as a MsgPairInvite frame.
+type PairInviteReply struct {
+	Status string `json:"status"`
+}
+
 // ManifestEntry describes one file or directory in a transfer offer.
 type ManifestEntry struct {
 	FileID       uint32 `json:"file_id"`

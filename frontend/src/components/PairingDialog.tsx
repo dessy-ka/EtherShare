@@ -17,6 +17,9 @@ interface PairingDialogProps {
 }
 
 const DIGIT_COUNT = 8;
+// After this many codes in a row that nobody entered, stop asking the other
+// computer to open its dialog again and let the user choose to continue.
+const MAX_AUTO_REGENERATIONS = 3;
 
 function secondsRemaining(expiresAt?: string): number {
   if (!expiresAt) return 0;
@@ -43,15 +46,27 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({
   const [shakeKey, setShakeKey] = useState(0);
   const [remaining, setRemaining] = useState(() => secondsRemaining(session?.expiresAt));
   const [regenerating, setRegenerating] = useState(false);
+  const [stalled, setStalled] = useState(false);
 
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const regenTriggeredForRef = useRef<string | undefined>(undefined);
   const successTimerRef = useRef<number | null>(null);
+  const regenCountRef = useRef(0);
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   useEffect(() => {
     setRemaining(secondsRemaining(session?.expiresAt));
     regenTriggeredForRef.current = undefined;
-  }, [session?.expiresAt, session?.code]);
+    setStalled(false);
+    // The other computer sent a fresh invite (its code changed): whatever was typed is stale.
+    if (session?.mode === 'enter' && statusRef.current !== 'verifying' && statusRef.current !== 'success') {
+      setDigits(Array(DIGIT_COUNT).fill(''));
+      setStatus('idle');
+      setError('');
+      window.setTimeout(() => inputRefs.current[0]?.focus(), 30);
+    }
+  }, [session?.expiresAt, session?.code, session?.mode]);
 
   useEffect(() => {
     if (session?.mode === 'enter') {
@@ -79,6 +94,11 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({
         regenTriggeredForRef.current !== session.expiresAt
       ) {
         regenTriggeredForRef.current = session.expiresAt;
+        if (regenCountRef.current >= MAX_AUTO_REGENERATIONS) {
+          setStalled(true);
+          return;
+        }
+        regenCountRef.current += 1;
         setRegenerating(true);
         void onRegenerate(session.peer).finally(() => setRegenerating(false));
       }
@@ -219,31 +239,50 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({
   };
 
   const handleCancel = () => {
-    if (mode === 'show') {
-      void bridge.cancelPairing();
+    // Dismissing the entry dialog tells the backend to answer this computer's
+    // further invites with "declined" for a while, so the dialog doesn't pop straight back.
+    if (mode === 'enter' && status !== 'success') {
+      void bridge.declinePairing(peer.device_id).catch(() => undefined);
     }
     onClose();
   };
+
+  const handleNewCode = () => {
+    regenCountRef.current = 1;
+    regenTriggeredForRef.current = session.expiresAt;
+    setStalled(false);
+    setRegenerating(true);
+    void onRegenerate(peer).finally(() => setRegenerating(false));
+  };
+
+  const name = <span className="pairing-name">{peer.device_name}</span>;
 
   const formattedCode = code && code.length === 8 ? `${code.slice(0, 4)} — ${code.slice(4)}` : '•••• — ••••';
 
   return (
     <div className="modal-backdrop" onClick={handleCancel}>
       <div className="completion-modal pairing-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Pair with {peer.device_name}</h2>
+        <h2>Pair with {name}</h2>
 
         {mode === 'show' ? (
           <div>
-            <p>Enter this 8-digit code on {peer.device_name} to complete pairing.</p>
+            <p>Enter this 8-digit code on {name} to complete pairing.</p>
             <div className="pairing-code-display" aria-label="Pairing code">
               {formattedCode}
             </div>
             <div className={`pairing-timer ${remaining <= 15 ? 'expiring' : ''}`}>
               {regenerating
                 ? 'Generating a new code…'
-                : `New code in ${formatTimer(remaining)}`}
+                : stalled
+                  ? 'Code expired'
+                  : `New code in ${formatTimer(remaining)}`}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'center', marginTop: 18 }}>
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10, marginTop: 18 }}>
+              {stalled && !regenerating && (
+                <button type="button" className="primary" onClick={handleNewCode}>
+                  Get a new code
+                </button>
+              )}
               <button type="button" className="secondary" onClick={handleCancel}>
                 Cancel
               </button>
@@ -251,7 +290,7 @@ export const PairingDialog: React.FC<PairingDialogProps> = ({
           </div>
         ) : (
           <div>
-            <p>Enter the 8-digit pairing code shown on {peer.device_name}.</p>
+            <p>Enter the 8-digit pairing code shown on {name}.</p>
 
             <div
               key={shakeKey}

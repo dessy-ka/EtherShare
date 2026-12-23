@@ -1871,3 +1871,13 @@ button:disabled {
     animation: none;
   }
 }
+
+/* Device names such as OFFICE-PC must not wrap at the hyphen. */
+.pairing-name {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}

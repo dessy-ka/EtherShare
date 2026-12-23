@@ -37,12 +37,20 @@ export function AcceptTransfer(transferID: string): $CancellablePromise<void> {
     return $Call.ByID(2290828641, transferID);
 }
 
+export function CancelPairing(): $CancellablePromise<void> {
+    return $Call.ByID(2466060028);
+}
+
 export function CancelTransfer(transferID: string): $CancellablePromise<void> {
     return $Call.ByID(1280883035, transferID);
 }
 
 export function ClearHistory(): $CancellablePromise<void> {
     return $Call.ByID(3899922589);
+}
+
+export function DeclinePairing(peerID: string): $CancellablePromise<void> {
+    return $Call.ByID(1879797852, peerID);
 }
 
 export function GeneratePairingCode(): $CancellablePromise<{ [_ in string]?: any } | null> {
@@ -147,6 +155,10 @@ export function SetApp(app: application$0.App | null): $CancellablePromise<void>
  */
 export function Shutdown(): $CancellablePromise<void> {
     return $Call.ByID(3905216572);
+}
+
+export function StartPairing(peerID: string): $CancellablePromise<{ [_ in string]?: any } | null> {
+    return $Call.ByID(3019230702, peerID);
 }
 
 /**

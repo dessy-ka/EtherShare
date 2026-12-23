@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1038,5 +1039,232 @@ func TestHistoryRetentionSettingIsValidatedAndApplied(t *testing.T) {
 	}
 	if status(s, "old") != "" {
 		t.Fatal("old transfer should have been removed when retention was set")
+	}
+}
+
+// ---- pairing invites ----
+
+// captureEvents records every event of the given name that s emits.
+func captureEvents(s *Service, name string) func() []map[string]any {
+	var mu sync.Mutex
+	var got []map[string]any
+	s.eventHook = func(n string, data any) {
+		if m, ok := data.(map[string]any); ok && n == name {
+			mu.Lock()
+			got = append(got, m)
+			mu.Unlock()
+		}
+	}
+	return func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]map[string]any(nil), got...)
+	}
+}
+
+// pairingWith reports who s is currently pairing with, under the lock the service uses.
+func pairingWith(s *Service) string {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+	return s.pairPeer
+}
+
+func idOf(s *Service) string { return s.securityMgr.GetIdentity().DeviceID }
+
+func TestPairInviteOpensTheDialogAndPairing(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	invites := captureEvents(b, "peer:pair_invite")
+
+	res, err := a.StartPairing(idOf(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "B to get the invite", func() bool { return len(invites()) == 1 })
+	inv := invites()[0]
+	if inv["peer_id"] != idOf(a) || inv["peer_name"] != "peer" || inv["expires_at"] != res["expires_at"] {
+		t.Fatalf("unexpected invite event: %v", inv)
+	}
+	if _, leaked := inv["code"]; leaked {
+		t.Fatal("the invite leaked the code")
+	}
+	if _, err := b.InitiatePairing(idOf(a), "00000000"); err == nil {
+		t.Fatal("a wrong code paired")
+	}
+	res, err = a.StartPairing(idOf(b)) // a fresh code, as after an expiry
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.InitiatePairing(idOf(a), res["code"].(string)); err != nil {
+		t.Fatalf("pairing with the invited code: %v", err)
+	}
+	eventually(t, "both to trust each other", func() bool { return a.deviceStore.IsTrusted(idOf(b)) && b.deviceStore.IsTrusted(idOf(a)) })
+	for name, s := range map[string]*Service{"a": a, "b": b} {
+		if pairingWith(s) != "" {
+			t.Fatalf("%s still thinks it is pairing with %q after success", name, pairingWith(s))
+		}
+	}
+}
+
+func TestSecondInviteIsAnsweredBusyAndItsCodeCancelled(t *testing.T) {
+	a, b, c := newTestService(t), newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	announce(c, b)
+	announce(b, c)
+	invites := captureEvents(b, "peer:pair_invite")
+
+	if _, err := a.StartPairing(idOf(b)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "B to show A's invite", func() bool { return len(invites()) == 1 })
+
+	_, err := c.StartPairing(idOf(b))
+	if err == nil || !strings.Contains(err.Error(), "pairing with another device right now") {
+		t.Fatalf("want a busy message, got %v", err)
+	}
+	if pairingWith(c) != "" {
+		t.Fatal("C kept a pairing in progress after being told busy")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(invites()); n != 1 {
+		t.Fatalf("B's dialog was replaced: %d invite events", n)
+	}
+	// C's code is gone: nothing can pair with it.
+	if _, err := b.InitiatePairing(idOf(c), "12345678"); err == nil {
+		t.Fatal("pairing worked against a cancelled code")
+	}
+}
+
+func TestDismissedInviteIsAnsweredDeclinedWhileBlockedAndNoCodeKept(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	invites := captureEvents(b, "peer:pair_invite")
+
+	if _, err := a.StartPairing(idOf(b)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "B to show the invite", func() bool { return len(invites()) == 1 })
+	b.DeclinePairing(idOf(a)) // the user pressed Cancel on B
+
+	_, err := a.StartPairing(idOf(b)) // A's code expires and it tries again
+	if err == nil || !strings.Contains(err.Error(), "declined") {
+		t.Fatalf("want a declined message, got %v", err)
+	}
+	if pairingWith(a) != "" {
+		t.Fatal("A kept a pairing in progress after being declined")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(invites()); n != 1 {
+		t.Fatalf("the dismissed dialog came back: %d invite events", n)
+	}
+}
+
+func TestInviteFromADeviceThisComputerDoesNotSeeIsRefused(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b) // A can see B, but B has never seen A
+	invites := captureEvents(b, "peer:pair_invite")
+	_, err := a.StartPairing(idOf(b))
+	if err == nil || !strings.Contains(err.Error(), "does not recognise") {
+		t.Fatalf("want an 'unknown device' message, got %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(invites()); n != 0 {
+		t.Fatalf("an undiscovered device opened a dialog (%d events)", n)
+	}
+}
+
+func TestInviteFromTheWrongAddressIsRefused(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	// B knows A, but at a different address than the one A connects from.
+	b.discoveryEng.GetRegistry().Upsert(discovery.PeerEndpoint{
+		DeviceID: idOf(a), DeviceName: "peer", Addresses: []net.IP{net.ParseIP("10.9.9.9")}, Port: 1, LastSeen: time.Now(),
+	})
+	invites := captureEvents(b, "peer:pair_invite")
+	if _, err := a.StartPairing(idOf(b)); err == nil {
+		t.Fatal("an invite from an address the device never announced was accepted")
+	}
+	if n := len(invites()); n != 0 {
+		t.Fatalf("%d dialogs opened", n)
+	}
+}
+
+func TestInviteWithAnotherDevicesFingerprintIsIgnored(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	invites := captureEvents(b, "peer:pair_invite")
+
+	peer, _ := a.discoveryEng.GetRegistry().Get(idOf(b))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, _, err := a.connectToPeer(ctx, peer.Addresses, peer.Port, a.networkMgr.GetSelectedAdapter().IPv6IfIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	tlsCfg, _ := a.securityMgr.GetTLSConfig(false)
+	if err := sess.UpgradeToTLS(ctx, tlsCfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.exchangeHelloClient(sess); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := protocol.NewJSONFrame(protocol.MsgPairInvite, "", protocol.PairInviteMessage{
+		DeviceID: idOf(a), DeviceName: "Boss PC", Fingerprint: "someone-elses-fingerprint", ExpiresAt: time.Now().Add(time.Minute).Format(time.RFC3339),
+	})
+	_ = sess.Send(f)
+	time.Sleep(300 * time.Millisecond)
+	if n := len(invites()); n != 0 {
+		t.Fatalf("a forged invite opened %d dialogs", n)
+	}
+}
+
+func TestOnlyOnePairingAtATimeAndSameDeviceCanRefresh(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	invites := captureEvents(b, "peer:pair_invite")
+
+	if _, err := a.StartPairing(idOf(b)); err != nil {
+		t.Fatal(err)
+	}
+	// A regenerating its code for the same device is fine and refreshes B's dialog.
+	if _, err := a.StartPairing(idOf(b)); err != nil {
+		t.Fatalf("regenerating for the same device failed: %v", err)
+	}
+	eventually(t, "two invite events", func() bool { return len(invites()) == 2 })
+	// B is entering A's code, so it cannot start its own pairing with A at the same time.
+	if _, err := b.StartPairing(idOf(a)); err == nil {
+		t.Fatal("both computers ended up showing a code to each other")
+	}
+}
+
+func TestCancelPairingInvalidatesTheCodeAndForgetsThePairing(t *testing.T) {
+	a, b := newTestService(t), newTestService(t)
+	announce(a, b)
+	announce(b, a)
+	res, err := a.StartPairing(idOf(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.CancelPairing()
+	if pairingWith(a) != "" {
+		t.Fatal("pairing still in progress after cancel")
+	}
+	if _, err := b.InitiatePairing(idOf(a), res["code"].(string)); err == nil {
+		t.Fatal("a cancelled code still paired")
+	}
+}
+
+func TestHasAddressIgnoresIPv6Zone(t *testing.T) {
+	addrs := []net.IP{net.ParseIP("fe80::1"), net.ParseIP("192.168.1.5")}
+	for host, want := range map[string]bool{"fe80::1%Ethernet 2": true, "fe80::1": true, "192.168.1.5": true, "fe80::2": false, "nonsense": false} {
+		if got := hasAddress(addrs, host); got != want {
+			t.Errorf("hasAddress(%q) = %v, want %v", host, got, want)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import { ReceivedFiles } from './pages/ReceivedFiles';
 import { Settings, type ColorTheme, type Appearance } from './pages/Settings';
 import { bridge } from './services/wailsBridge';
 import { mergeSelection, rejectionMessage } from './utils/selection';
+import { errorText } from './utils/errors';
 import type {
   IncomingRequest,
   NetworkStatus,
@@ -139,6 +140,17 @@ export const App: React.FC = () => {
   selectedPeerRef.current = selectedPeerID;
   const pairingSessionRef = useRef<PairingSession | null>(null);
   pairingSessionRef.current = pairingSession;
+
+  // However a pairing dialog goes away (Cancel, Escape, backdrop, success, being replaced),
+  // the code it was showing must stop working and the backend must stop waiting on it.
+  const pairingPeerID = pairingSession?.peer.device_id;
+  const pairingMode = pairingSession?.mode;
+  useEffect(() => {
+    if (!pairingPeerID) return;
+    return () => {
+      void bridge.cancelPairing().catch(() => undefined);
+    };
+  }, [pairingPeerID, pairingMode]);
   const peersRef = useRef<PeerEndpoint[]>([]);
   peersRef.current = peers;
 
@@ -261,6 +273,16 @@ export const App: React.FC = () => {
           state: 'available',
           trusted: false,
         };
+        const open = pairingSessionRef.current;
+        if (open) {
+          // One pairing dialog at a time. The same computer sending a fresh invite
+          // (its code expired and was regenerated) refreshes the open dialog; any
+          // other invite is ignored, the backend has already told that computer we are busy.
+          if (open.mode === 'enter' && open.peer.device_id === invite.peer_id) {
+            setPairingSession({ ...open, expiresAt: invite.expires_at });
+          }
+          return;
+        }
         setPairingSession({
           peer,
           mode: 'enter',
@@ -414,7 +436,7 @@ export const App: React.FC = () => {
                   expiresAt: res.expires_at,
                 });
               } catch (e) {
-                showToast(String(e));
+                showToast(errorText(e));
               }
             }}
             selectedFiles={selectedFiles}
@@ -528,7 +550,9 @@ export const App: React.FC = () => {
                 : cur
             );
           } catch (e) {
-            showToast(String(e));
+            // The other computer is busy, declined, or gone: stop retrying and say why.
+            setPairingSession((cur) => (cur && cur.peer.device_id === p.device_id ? null : cur));
+            showToast(errorText(e));
           }
         }}
         onPaired={(name) => {

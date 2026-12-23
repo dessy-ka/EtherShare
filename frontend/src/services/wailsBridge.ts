@@ -35,6 +35,7 @@ export const bridge = {
   generatePairingCode: () => call<{ code: string; expires_at: string }>('GeneratePairingCode'),
   startPairing: (peerID: string) => call<{ code: string; expires_at: string }>('StartPairing', peerID),
   cancelPairing: () => call<void>('CancelPairing'),
+  declinePairing: (peerID: string) => call<void>('DeclinePairing', peerID),
   initiatePairing: (peerID: string, code: string) =>
     call<{ peer_id: string; peer_name: string; success: boolean }>('InitiatePairing', peerID, code),
   getTrustedDevices: () => call<TrustedDevice[]>('GetTrustedDevices'),
