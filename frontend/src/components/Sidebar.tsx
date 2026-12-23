@@ -139,7 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </svg>
         </span>
         <span className="status-label">{statusText}</span>
-        <div className="version">EtherShare {'\u00b7'} v1.0.1</div>
+        <div className="version">EtherShare {'\u00b7'} v1.1.0</div>
       </div>
     </aside>
   );
